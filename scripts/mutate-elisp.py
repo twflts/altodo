@@ -23,7 +23,9 @@ TARGET_FUNCTIONS = [
     "altodo--tag-end-ok-p",
     "altodo--string-tag-end-ok-p",
     "altodo--mask-inline-code",
+    "altodo--has-matching-comment-fence-close-p",
     "altodo--parse-priority-condition",
+    "altodo--date-matches-condition-p",
     "altodo--parse-date-condition",
     "altodo--expr-quoted-has-op-after-p",
     "altodo--expr-pattern-p",
@@ -42,6 +44,7 @@ TARGET_FUNCTIONS = [
 
 TEST_FILES = [
     "test/spec-q1-q8-test.el",
+    "test/sync-common-spec-test.el",
     "test/dsl-compiler-test.el",
     "test/dsl-review-test.el",
     "test/dsl-date-compile-test.el",

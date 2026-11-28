@@ -647,11 +647,12 @@ Selected と Active のエントリは、タイトルの face を取り除き、
 | 値             | 説明                                                 |
 |----------------|------------------------------------------------------|
 | `heading-only` | マッチ行と、その見出し（デフォルト）                 |
+| `parents`      | マッチ行、その祖先タスク、およびその見出し           |
 | `all`          | マッチ行、その見出し、およびマッチ行の複数行コメント |
 | `none`         | マッチ行のみ                                         |
 
-- 見出しは、ATX 見出しと Setext 見出し（題と下線の行）である
-- マッチ行の複数行コメントは、`:multiline-comment` を省略したとき、`all` のときだけ表示する。`heading-only` と `none` は表示しない。`:multiline-comment t` はどの値でも表示し、`nil` は `all` でも表示しない
+- 見出しは、ATX 見出し（0〜3 スペース字下げ含む）と Setext 見出し（題と下線の行）である
+- マッチ行の複数行コメントは、`:multiline-comment` を省略したとき、`all` のときだけ表示する。`heading-only`・`parents`・`none` は表示しない。`:multiline-comment t` はどの値でも表示し、`nil` は `all` でも表示しない
 - 値はシンボルで、引用符を付けずに書く。`.altodo-locals.el` と `altodo-default-filter-patterns` の中の `'all` は、`(quote all)` のリストになるため、未知の値として扱う。未知の値は、メッセージを 1 回表示して、`heading-only` として動作する
 
 **例**:
@@ -659,6 +660,9 @@ Selected と Active のエントリは、タイトルの face を取り除き、
 ```elisp
 ;; マッチ行と見出しを表示（デフォルト）
 (:title "Open - %n" :type search-simple :pattern "open" :display-context heading-only)
+
+;; マッチ行、祖先タスク、見出しを表示
+(:title "Open (parents) - %n" :type search-simple :pattern "open" :display-context parents)
 
 ;; マッチ行、見出し、複数行コメントを表示
 (:title "Open (all) - %n" :type search-simple :pattern "open" :display-context all)
@@ -1044,6 +1048,7 @@ Tomorrow
 | `between:START:END` | 範囲内            | `due-date:between:2024-01-01:2024-12-31` |
 | `within:N`          | 本日から N 日以内 | `due-date:within:7`                      |
 | `past:N`            | N 日以上前        | `due-date:past:3`                        |
+| `recent:N`          | 過去 N 日以内     | `done-date:recent:7`                     |
 | `DATE`              | 指定日に一致      | `due-date:2024-06-30`                    |
 
 `start-date:CONDITION` は、`overdue` の代わりに `passed`（開始日が過去）、`not-yet`（開始日が未来）を使う。`done-date:CONDITION` は `#done` タグの解決済みローカル暦日（オフセット付き ISO 8601 および Unix 時間はローカルタイムゾーンへ変換）に対して評価し、`overdue` の代わりに `passed` を使う。それ以外の条件は共通である。

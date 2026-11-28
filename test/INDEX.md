@@ -4,7 +4,7 @@
 
 ## 使い方
 
-- 全体: 117 ファイル、1186 テスト
+- 全体: 118 ファイル、1194 テスト
 - 実行: `scripts/run-tests.sh [test/NAME.el]`。ベースラインとの差分だけを報告する
 - 関数に対応するテストを探す: `grep -l 'altodo--関数名' test/*.el`
 - 共通の道具: `test/altodo-test-helper.el`（`altodo-test-with-buffer`、`-with-temp-dir`、`-with-locals`、`-with-today`、`altodo-test-file`）
@@ -93,6 +93,7 @@
 | `helper-date-test` | 5 | Tests for date helper functions | `altodo--today-start`、`altodo--parse-date`、`altodo--days-diff` |  |
 | `spec-q1-q8-test` | 13 | Tests for Q1-Q8 unified specification and optimizations | `altodo--done-tag-days-ago`、`altodo--line-done-date-value`、`altodo-move-all-done-tasks` |  |
 | `start-date-filter-test` | 30 | Tests for start date filter | `altodo--start-date-matches-p`、`altodo--parse-start-date-condition`、`altodo--line-start-date-value` |  |
+| `sync-common-spec-test` | 8 | Tests for common spec items synced from altodo.py | `altodo--date-matches-condition-p`、`altodo--mask-inline-code`、`altodo-move-include-cancelled-without-done` |  |
 | `utility-remaining-test` | 4 | Tests for remaining utility functions | `altodo--format-to-regex`、`altodo--date-regex-info`、`altodo--date-regex-match` |  |
 
 ## 完了タスクの移動

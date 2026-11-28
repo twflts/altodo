@@ -85,7 +85,7 @@ Below is an example of tasks written in altodo format.
 
 altodo is a TODO format that can be embedded in Markdown (CommonMark).
 The design avoids conflicts with other Markdown (CommonMark) syntax (headings, lists, code blocks, etc.), so Markdown (CommonMark) syntax including inline elements can be used as-is.
-Text with altodo syntax (tags, person tags, dates, task marks, etc.) inside inline code (enclosed in backticks) or a fenced code block is treated the same as Markdown (CommonMark) code and does not have the effect of altodo syntax for either highlighting or filtering.
+Text with altodo syntax (tags, person tags, dates, task marks, etc.) inside inline code (enclosed in backticks, following CommonMark odd-backslash escaping), fenced code blocks, or leading YAML front matter (`---` to `---` or `...`) does not have the effect of altodo syntax for either highlighting or filtering. ATX headings allow 0-3 leading spaces per CommonMark.
 However, because altodo expresses nesting and multi-line comments with indentation, indented task lines, single-line comment lines, and multi-line comments are never treated as Markdown (CommonMark) indented code blocks, even right after a blank line.
 
 
@@ -131,7 +131,7 @@ Multi-line comments are comment lines spanning multiple lines attached to a task
 - Every line with the same indentation as the first line, other than a task line or a single-line comment line (`/// `), is part of the multi-line comment. This includes Markdown lists, links (`[text](URL)`), and fenced code blocks.
 - Subsequent lines of a multi-line comment have the same indentation as the previous multi-line comment line. A line that keeps the indentation but contains only spaces is also part of the multi-line comment.
 - A multi-line comment ends with a line whose indentation is different (shallower or deeper), or a completely empty line (zero characters). Except inside a fenced code block, there is no exception: a more deeply indented line, such as a nested Markdown list item, is not part of the multi-line comment.
-- When a fenced code block (3 or more backticks or tildes) begins at the same indentation as the multi-line comment, all subsequent lines until a closing fence of the same character, at least the same length, and the same indentation remain part of the multi-line comment with altodo syntax disabled—including more deeply indented lines, completely empty lines (zero characters), and lines starting with a task state mark.
+- When a fenced code block (3 or more backticks or tildes) begins at the same indentation as the multi-line comment and a matching closing fence of the same character, at least the same length, and the same indentation exists later in the document, all subsequent lines until that closing fence remain part of the multi-line comment with altodo syntax disabled—including more deeply indented lines, completely empty lines (zero characters), and lines starting with a task state mark. If no matching closing fence exists, the unclosed fence line is treated as plain comment text so subsequent headings and tasks are not swallowed.
 - Outside a fenced code block, a line starting with a task state mark is always a task line. To write text that starts with a task state mark as-is in a multi-line comment, enclose it in a fenced code block.
 
 __Example__

@@ -19,6 +19,7 @@ from altodo import (
     FileOperationError,
     MovePreconditionError,
     MoveUnit,
+    _extract_movable_with_stats,
     _trim_trailing_blank_pos,
     build_updated_done_lines,
     build_updated_source_lines,
@@ -201,11 +202,12 @@ class TestMoverPureLogic(unittest.TestCase):
             "[x] second",
         ]
         updated = build_updated_done_lines(done_lines, entries)
-        # 重複見出しは最初に出現した # Dup へ挿入
-        self.assertEqual(updated[1], "[x] first")
-        self.assertEqual(updated[2], "[x] for dup")
-        # 空パスは末尾追記
-        self.assertEqual(updated[-1], "[x] headless")
+        # 重複見出しは最初に出現した # Dup へ挿入、#2: 見出しなしタスクは先頭（見出しなし領域）へ配置
+        self.assertEqual(updated[0], "[x] headless")
+        self.assertEqual(updated[1], "")
+        self.assertEqual(updated[2], "# Dup")
+        self.assertEqual(updated[3], "[x] first")
+        self.assertEqual(updated[4], "[x] for dup")
 
     def test_insertion_blank_line_boundaries(self) -> None:
         # 1) 見出し直下が空行のみのセクションへ挿入（min_idx 境界、見出しの前へ食い込まない）
@@ -215,13 +217,13 @@ class TestMoverPureLogic(unittest.TestCase):
         res1 = build_updated_done_lines(done1, extract_movable_entries(src1))
         self.assertEqual(res1, ["# A", "[x] task A", "", "", "# B", "[x] task B"])
 
-        # 2) 途中一致の空行制御（親セクション末尾が非空行 vs 空行）
+        # 2) 途中一致の空行制御（親セクション末尾が非空行 vs #15 見出し直後空行スタイル追従）
         src2 = parse_document(["# P", "## Sub", "[x] s1"])
         entries2 = extract_movable_entries(src2)
         res2_nonblank = build_updated_done_lines(["# P", "[x] p1"], entries2)
         self.assertEqual(res2_nonblank, ["# P", "[x] p1", "", "## Sub", "[x] s1"])
         res2_blank = build_updated_done_lines(["# P", "", "# Q"], entries2)
-        self.assertEqual(res2_blank, ["# P", "", "## Sub", "[x] s1", "", "# Q"])
+        self.assertEqual(res2_blank, ["# P", "", "## Sub", "", "[x] s1", "", "# Q"])
 
         # 3) 全不一致（新規トップ見出し）の空行制御（空 done・末尾空行・末尾非空行）
         src3 = parse_document(["# New", "[x] n1"])
@@ -239,6 +241,84 @@ class TestMoverPureLogic(unittest.TestCase):
             ["# Old", "[x] o1", "", "# New", "[x] n1"],
         )
 
+    def test_feedback_bugs_1_2_13_14_and_15(self) -> None:
+        # #1: 未閉じコメント内フェンスがあっても後続の見出し・未完了タスクは移動されない
+        f1_lines = [
+            "# Top",
+            "[x] done task #done:2026-01-01",
+            "    ```",
+            "    code never closed",
+            "",
+            "# Important",
+            "[ ] open task",
+        ]
+        f1_doc = parse_document(f1_lines)
+        f1_entries = extract_movable_entries(f1_doc)
+        self.assertEqual(len(f1_entries), 1)
+        self.assertEqual((f1_entries[0].start_idx, f1_entries[0].end_idx), (1, 3))
+        remaining = build_updated_source_lines(f1_lines, f1_entries)
+        self.assertIn("# Important", remaining)
+        self.assertIn("[ ] open task", remaining)
+
+        # #2: 見出しなしタスク + 見出し付きタスクを新規 done へ移動すると見出しなしが先頭に来る
+        h_doc = parse_document(
+            ["[x] headless #done:2026-01-01", "", "# H1", "[x] in h1 #done:2026-01-01"]
+        )
+        h_done = build_updated_done_lines([], extract_movable_entries(h_doc))
+        self.assertEqual(
+            h_done,
+            ["[x] headless #done:2026-01-01", "", "# H1", "[x] in h1 #done:2026-01-01"],
+        )
+
+        # #13: --include-cancelled-without-done で #done なしの [~] を移動対象に含められる
+        c_doc = parse_document(["[~] dropped", "[x] no done"])
+        self.assertEqual(
+            extract_movable_entries(c_doc, after_days=1, today=date(2026, 10, 10)),
+            [],
+        )
+        c_entries = extract_movable_entries(
+            c_doc,
+            after_days=1,
+            today=date(2026, 10, 10),
+            include_cancelled_without_done=True,
+        )
+        self.assertEqual(len(c_entries), 1)
+        self.assertEqual(c_entries[0].lines, ("[~] dropped",))
+
+        # #14: 削除箇所を跨ぐ連続空行の蓄積を 1 行に整える
+        b_lines = ["# H", "", "[x] moved", "", "[ ] keep"]
+        b_doc = parse_document(b_lines)
+        b_rem = build_updated_source_lines(b_lines, extract_movable_entries(b_doc))
+        self.assertEqual(b_rem, ["# H", "", "[ ] keep"])
+
+        # SkipStats の内訳検証（subtree / line 双方、件数を非対称にして誤加算も検出）および見出し末尾 done 境界
+        st_doc = parse_document(
+            [
+                "[x] no done 1",
+                "[x] no done 2",
+                "[x] too recent #done:2026-10-09",
+                "[x] has open child #done:2026-10-01",
+                "    [ ] open child",
+            ]
+        )
+        _, stats_sub = _extract_movable_with_stats(
+            st_doc, unit=MoveUnit.SUBTREE, after_days=7, today=date(2026, 10, 10)
+        )
+        self.assertEqual(
+            (stats_sub.missing_done, stats_sub.too_recent, stats_sub.open_children),
+            (2, 1, 1),
+        )
+        _, stats_line = _extract_movable_with_stats(
+            st_doc, unit=MoveUnit.LINE, after_days=7, today=date(2026, 10, 10)
+        )
+        self.assertEqual((stats_line.missing_done, stats_line.too_recent), (2, 1))
+
+        # 見出しが最終行の done ファイル（content_start == len(lines) 境界）
+        only_h_done = build_updated_done_lines(
+            ["# Only"], extract_movable_entries(parse_document(["# New", "[x] a"]))
+        )
+        self.assertEqual(only_h_done, ["# Only", "", "# New", "[x] a"])
+
 
 class TestMoverFileOperations(unittest.TestCase):
     """ファイル操作・事前検証・シンボリックリンク・異常系モックのテスト。"""
@@ -254,8 +334,33 @@ class TestMoverFileOperations(unittest.TestCase):
             moved = execute_move_done(plan)
             self.assertEqual(moved, 1)
             self.assertEqual(src.read_bytes(), b"# Work\r\n[ ] open\r\n")
-            self.assertEqual(done.read_bytes(), b"# Work\n[x] done task\n")
+            # #4: 新規 done は元ファイルの CRLF と umask 適用モードを引き継ぐ
+            self.assertEqual(done.read_bytes(), b"# Work\r\n[x] done task\r\n")
             self.assertEqual(stat.S_IMODE(os.stat(src).st_mode), 0o640)
+            u = os.umask(0o022)
+            os.umask(u)
+            self.assertEqual(stat.S_IMODE(os.stat(done).st_mode), 0o666 & ~u)
+
+    def test_bom_trailing_newline_and_concurrent_edit_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # #3 & #14: BOM 保持・末尾改行なし保持
+            src = Path(td) / "bom.altodo"
+            done = Path(td) / "bom_done.altodo"
+            src.write_bytes(b"\xef\xbb\xbf# Head\n[x] done\n[ ] open")
+            plan = plan_move_done(str(src))
+            self.assertEqual(execute_move_done(plan), 1)
+            self.assertEqual(src.read_bytes(), b"\xef\xbb\xbf# Head\n[ ] open")
+            self.assertEqual(done.read_bytes(), b"\xef\xbb\xbf# Head\n[x] done\n")
+
+            # #7: 読み込み後の外部変更を検知して中止する
+            src2 = Path(td) / "race.altodo"
+            done2 = Path(td) / "race_done.altodo"
+            src2.write_text("[x] done\n[ ] open\n", encoding="utf-8")
+            plan2 = plan_move_done(str(src2))
+            src2.write_text("[x] done\n[ ] open\n[ ] edited concurrently\n", encoding="utf-8")
+            with self.assertRaises(FileOperationError):
+                execute_move_done(plan2)
+            self.assertFalse(done2.exists())
 
     def test_zero_movable_does_not_create_done_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:

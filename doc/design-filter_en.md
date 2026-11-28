@@ -647,11 +647,12 @@ Controls which lines are displayed in addition to the matched lines when a filte
 | Value          | Description                                                                 |
 |----------------|-----------------------------------------------------------------------------|
 | `heading-only` | Matched lines and their headings (default)                                  |
+| `parents`      | Matched lines, their ancestor tasks, and their headings                     |
 | `all`          | Matched lines, their headings, and the multi-line comments of matched lines |
 | `none`         | Matched lines only                                                          |
 
-- Headings are ATX headings and Setext headings (the title and the underline)
-- The multi-line comments of matched lines: when `:multiline-comment` is omitted, only `all` displays them; `heading-only` and `none` do not. `:multiline-comment t` displays them with any value, and `nil` hides them even with `all`
+- Headings are ATX headings (including 0-3 leading spaces) and Setext headings (the title and the underline)
+- The multi-line comments of matched lines: when `:multiline-comment` is omitted, only `all` displays them; `heading-only`, `parents`, and `none` do not. `:multiline-comment t` displays them with any value, and `nil` hides them even with `all`
 - The value is a symbol written without a quote. A `'all` inside `.altodo-locals.el` or `altodo-default-filter-patterns` becomes the list `(quote all)`, which is an unknown value. An unknown value shows a message once and works as `heading-only`
 
 **Examples**:
@@ -659,6 +660,9 @@ Controls which lines are displayed in addition to the matched lines when a filte
 ```elisp
 ;; Show matched lines and headings (default)
 (:title "Open - %n" :type search-simple :pattern "open" :display-context heading-only)
+
+;; Show matched lines, ancestor tasks, and headings
+(:title "Open (parents) - %n" :type search-simple :pattern "open" :display-context parents)
 
 ;; Show matched lines, headings, and multi-line comments
 (:title "Open (all) - %n" :type search-simple :pattern "open" :display-context all)
@@ -1043,6 +1047,7 @@ Due dates (`-> DATE`), start dates (`DATE ->`), and completion dates (`#done:TIM
 | `between:START:END` | Within the range                   | `due-date:between:2024-01-01:2024-12-31` |
 | `within:N`          | Within N days from today           | `due-date:within:7`                      |
 | `past:N`            | N or more days ago                 | `due-date:past:3`                        |
+| `recent:N`          | Within the past N days (inclusive) | `done-date:recent:7`                     |
 | `DATE`              | Matches the specified date         | `due-date:2024-06-30`                    |
 
 For `start-date:CONDITION`, use `passed` (in the past) and `not-yet` (in the future) instead of `overdue`. For `done-date:CONDITION`, the resolved local calendar date of `#done` (offset ISO 8601 and Unix times converted to local time zone) is evaluated using `passed` instead of `overdue`. The other conditions are common.

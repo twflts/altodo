@@ -311,7 +311,7 @@ The matchers gave up after 1000 candidates in one call."
         (forward-line -2)
         (font-lock-ensure)
         (should (altodo--in-fenced-code-block-p))
-        ;; YAML front matter still delegates to markdown-mode.
+        ;; YAML front matter is handled directly without asking markdown-mode.
         (erase-buffer)
         (insert "---\ntitle: x\n---\n[ ] a\n")
         (goto-char (point-min))
@@ -319,7 +319,7 @@ The matchers gave up after 1000 candidates in one call."
         (font-lock-ensure)
         (setq calls 0)
         (should (altodo--in-fenced-code-block-p))
-        (should (> calls 0))))))
+        (should (zerop calls))))))
 
 (ert-deftest perf-cache-fence-marker-follows-text ()
   "The markers are looked for again when the text changes."

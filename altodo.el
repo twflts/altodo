@@ -272,39 +272,64 @@ Callers verify that the match ends at whitespace or end of line.")
 (defun altodo--mask-inline-code (str)
   "Return STR with CommonMark inline code spans replaced by underscores.
 Length and character positions are preserved so tag, person, and date
-matching never hits inside backtick spans.  Returns STR unchanged if it
-contains no backtick."
+matching never hits inside backtick spans.  Backticks immediately
+preceded by an odd number of backslashes do not open a code span.
+Returns STR unchanged if it contains no backtick."
   (if (not (string-search "`" str))
       str
     (let ((len (length str))
           (out (copy-sequence str))
-          (i 0))
+          (runs nil)
+          (by-len (make-hash-table :test 'eql))
+          (i 0)
+          (run-count 0))
+      ;; Pass 1: collect backtick runs and index positions by length.
       (while (< i len)
         (if (/= (aref str i) ?`)
             (setq i (1+ i))
-          (let ((start i)
-                (ticks 0))
+          (let ((bs 0)
+                (k (1- i))
+                (start i))
+            (while (and (>= k 0) (= (aref str k) ?\\))
+              (setq bs (1+ bs) k (1- k)))
             (while (and (< i len) (= (aref str i) ?`))
-              (setq ticks (1+ ticks) i (1+ i)))
-            (let ((j i)
-                  (close-end nil))
-              (while (and (< j len) (not close-end))
-                (if (/= (aref str j) ?`)
-                    (setq j (1+ j))
-                  (let ((run-start j)
-                        (run 0))
-                    (while (and (< j len) (= (aref str j) ?`))
-                      (setq run (1+ run) j (1+ j)))
-                    (when (= run ticks)
-                      (setq close-end j))
-                    (ignore run-start))))
-              (if close-end
+              (setq i (1+ i)))
+            (let ((tlen (- i start)))
+              (if (= (logand bs 1) 1)
                   (progn
-                    (dotimes (k (- close-end start))
-                      (aset out (+ start k) ?_))
-                    (setq i close-end))
-                ;; Unmatched opener: leave these backticks untouched.
-                nil)))))
+                    (push (vector start (1+ start) 1 nil) runs)
+                    (push run-count (gethash 1 by-len))
+                    (setq run-count (1+ run-count))
+                    (when (> tlen 1)
+                      (push (vector (1+ start) i (1- tlen) t) runs)
+                      (push run-count (gethash (1- tlen) by-len))
+                      (setq run-count (1+ run-count))))
+                (push (vector start i tlen t) runs)
+                (push run-count (gethash tlen by-len))
+                (setq run-count (1+ run-count)))))))
+      ;; Pass 2: monotonic O(L) matching per run length.
+      (let ((runs-vec (vconcat (nreverse runs)))
+            (ptrs (make-hash-table :test 'eql))
+            (r 0))
+        (maphash (lambda (key val) (puthash key (nreverse val) ptrs)) by-len)
+        (while (< r run-count)
+          (let* ((entry (aref runs-vec r))
+                 (start (aref entry 0))
+                 (tlen (aref entry 2))
+                 (can-open (aref entry 3)))
+            (if (not can-open)
+                (setq r (1+ r))
+              (let ((pos-list (gethash tlen ptrs)))
+                (while (and pos-list (<= (car pos-list) r))
+                  (setq pos-list (cdr pos-list)))
+                (puthash tlen pos-list ptrs)
+                (if pos-list
+                    (let* ((close-idx (car pos-list))
+                           (close-end (aref (aref runs-vec close-idx) 1)))
+                      (dotimes (m (- close-end start))
+                        (aset out (+ start m) ?_))
+                      (setq r (1+ close-idx)))
+                  (setq r (1+ r))))))))
       out)))
 
 (defcustom altodo-date-format nil
@@ -921,7 +946,7 @@ They are not recognized in a multi-line comment or a fenced code block."
       (and (not (altodo--in-fenced-code-block-p))
            (or (looking-at altodo-task-regex)
                (looking-at altodo-comment-regex)
-               (looking-at "^#+[ \t]+")
+               (looking-at "^ \\{0,3\\}#+[ \t]+")
                (altodo--line-heading-p))
            t))))
 
@@ -947,7 +972,7 @@ multi-line comment line is one too."
     (beginning-of-line)
     (or (looking-at altodo-task-regex)
         (looking-at altodo-comment-regex)
-        (looking-at "^#+[ \t]")
+        (looking-at "^ \\{0,3\\}#+[ \t]")
         (and multiline (altodo--multiline-comment-p))
         (altodo--line-heading-p))))
 
@@ -1865,18 +1890,84 @@ TABLE maps `line-beginning-position' to \\='top-fence for lines inside a
 top-level fenced code block, or to the positive integer comment indent for
 lines inside a fenced code block started within a multi-line comment.")
 
+(defvar-local altodo--yaml-front-matter-cache nil
+  "Cached end position of leading YAML front matter, as (KEY . POS-OR-NIL).")
+
+(defun altodo--yaml-front-matter-end-pos ()
+  "Return buffer position right after leading YAML front matter, or nil.
+YAML front matter starts on the first line with `---' and ends on a
+subsequent line matching `---' or `...'.  The returned position is the
+beginning of the line following the closing delimiter (or `point-max')."
+  (let ((key (list (buffer-chars-modified-tick) (point-min) (point-max))))
+    (unless (equal (car altodo--yaml-front-matter-cache) key)
+      (setq altodo--yaml-front-matter-cache
+            (cons key
+                  (save-excursion
+                    (save-restriction
+                      (widen)
+                      (goto-char (point-min))
+                      (when (looking-at "^---[ \t]*$")
+                        (let ((found nil))
+                          (while (and (not found)
+                                      (zerop (forward-line 1))
+                                      (not (eobp)))
+                            (when (looking-at "^\\(?:---\\|\\.\\.\\.\\)[ \t]*$")
+                              (setq found (line-beginning-position 2))))
+                          found)))))))
+    (cdr altodo--yaml-front-matter-cache)))
+
+(defun altodo--build-comment-fence-close-index ()
+  "Build hash table of closing fence candidates at indent >= `altodo-indent-size'.
+Maps (INDENT . CHAR) to ascending list of (LINE-POS . FENCE-LEN)."
+  (let ((index (make-hash-table :test 'equal))
+        (case-fold-search nil))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char (or (altodo--yaml-front-matter-end-pos) (point-min)))
+        (while (not (eobp))
+          (let ((indent (altodo--leading-spaces)))
+            (when (and (>= indent altodo-indent-size)
+                       (looking-at "^ +\\(`\\{3,\\}\\|~\\{3,\\}\\)[ \t]*$"))
+              (let* ((fence (match-string 1))
+                     (key (cons indent (aref fence 0))))
+                (push (cons (line-beginning-position) (length fence))
+                      (gethash key index)))))
+          (forward-line 1))))
+    (maphash (lambda (key val) (puthash key (nreverse val) index)) index)
+    index))
+
+(defun altodo--has-matching-comment-fence-close-p (index pos indent ch flen)
+  "Return non-nil if INDEX has a closing fence after POS for INDENT, CH, FLEN."
+  (let ((candidates (gethash (cons indent ch) index))
+        (found nil))
+    (while (and candidates (not found))
+      (let ((entry (car candidates)))
+        (when (and (> (car entry) pos) (>= (cdr entry) flen))
+          (setq found t)))
+      (setq candidates (cdr candidates)))
+    found))
+
 (defun altodo--compute-fence-state-table ()
   "Scan the buffer once and return a hash table of fenced code block lines.
-Maps `line-beginning-position' to \\='top-fence or a positive integer
-indicating the multi-line comment indentation that owns the fenced block."
+Maps `line-beginning-position' to \\='top-fence, \\='yaml-front-matter, or a
+positive integer indicating the multi-line comment indentation that owns the
+fenced block.  An unclosed fence inside a multi-line comment stays plain
+comment text rather than swallowing subsequent headings or tasks."
   (let ((table (make-hash-table :test 'eql))
         (in-fence nil)     ; nil or (KIND CHAR LEN OWNER-INDENT)
         (comment-indent nil)
-        (prev-owner-indent nil))
+        (prev-owner-indent nil)
+        (close-index nil)
+        (fm-end (altodo--yaml-front-matter-end-pos)))
     (save-excursion
       (save-restriction
         (widen)
         (goto-char (point-min))
+        (when fm-end
+          (while (and (not (eobp)) (< (point) fm-end))
+            (puthash (point) 'yaml-front-matter table)
+            (forward-line 1)))
         (let ((case-fold-search nil))
           (while (not (eobp))
             (let ((line-pos (point)))
@@ -1942,8 +2033,13 @@ indicating the multi-line comment indentation that owns the fenced block."
                                           "`"
                                           (buffer-substring-no-properties
                                            (match-end 1) (line-end-position))))
-                              (puthash line-pos indent table)
-                              (setq in-fence (list 'comment ch flen indent))))))
+                              (unless close-index
+                                (setq close-index
+                                      (altodo--build-comment-fence-close-index)))
+                              (when (altodo--has-matching-comment-fence-close-p
+                                     close-index line-pos indent ch flen)
+                                (puthash line-pos indent table)
+                                (setq in-fence (list 'comment ch flen indent)))))))
                     (setq comment-indent nil
                           prev-owner-indent nil))))))
             (forward-line 1)))))
@@ -2075,7 +2171,7 @@ ends the comment."
     (let ((fstate (altodo--line-fence-state)))
       (cond
        ((integerp fstate) t)
-       ((eq fstate 'top-fence) nil)
+       ((memq fstate '(top-fence yaml-front-matter)) nil)
        (t
         (let ((indent (altodo--leading-spaces)))
           (and (> indent 0)
@@ -2500,6 +2596,7 @@ DISPLAY-CONTEXT (default \\='heading-only) controls display of heading and
 comment lines:
   - \\='all: show heading and multiline comments
   - \\='heading-only: show heading only
+  - \\='parents: show heading and ancestor tasks of matched lines
   - \\='none: show matched lines only"
   (let* ((ctx (or display-context 'heading-only))
          (show-multiline (if (eq show-multiline-comment 'auto)
@@ -2654,7 +2751,7 @@ ranges are buffer positions.  The vector keeps the buffer order."
                       (heading-line
                        (progn (goto-char (car range))
                               (forward-line -1)
-                              (if (looking-at "^#+[ \t]+")
+                              (if (looking-at "^ \\{0,3\\}#+[ \t]+")
                                   (1- start-line)
                                 (- start-line 2)))))
                  (list heading-line start-line end-line)))
@@ -2714,16 +2811,20 @@ of the line after the comment, which is not added."
   display-lines)
 
 (cl-defun altodo--compute-display-lines (matched-lines display-context
-                                                    &optional (show-multiline t))
+                                                    &optional (show-multiline 'auto))
   "Compute display lines based on DISPLAY-CONTEXT option.
 MATCHED-LINES: list of line numbers that match the filter
-DISPLAY-CONTEXT: \\='all, \\='heading-only, or \\='none
-SHOW-MULTILINE: nil leaves out the multiline comments of the matched lines;
-it is t by default.
-Returns: list of line numbers to display (including heading and comment lines)"
+DISPLAY-CONTEXT: \\='all, \\='heading-only, \\='parents, or \\='none
+SHOW-MULTILINE: t includes multiline comments of matched lines, nil omits
+them, and `auto' (default) includes them only when DISPLAY-CONTEXT is `all'.
+Returns: list of line numbers to display (including heading, ancestor, and
+comment lines)."
   ;; Fill the heading cache, as the other filter functions use it.
-  (let ((heading-ranges (altodo--compute-all-heading-ranges)))
-    (if (not (memq display-context '(all heading-only)))
+  (let ((heading-ranges (altodo--compute-all-heading-ranges))
+        (effective-multiline (if (eq show-multiline 'auto)
+                                 (eq display-context 'all)
+                               show-multiline)))
+    (if (not (memq display-context '(all heading-only parents)))
         matched-lines
       (let* ((display-lines matched-lines)
              ;; The lines of DISPLAY-LINES, for the membership tests.
@@ -2752,8 +2853,20 @@ Returns: list of line numbers to display (including heading and comment lines)"
                     (let ((added display-lines))
                       (while (not (eq added previous))
                         (puthash (car added) t seen)
-                        (setq added (cdr added)))))))))
-          (when (and (eq display-context 'all) show-multiline)
+                        (setq added (cdr added))))))))
+            ;; When `parents', include all ancestor task lines of the match.
+            (when (eq display-context 'parents)
+              (save-excursion
+                (altodo--goto-line line)
+                (let ((parent-pos (car (altodo--line-ancestors))))
+                  (while parent-pos
+                    (goto-char parent-pos)
+                    (let ((parent-line (line-number-at-pos)))
+                      (unless (gethash parent-line seen)
+                        (puthash parent-line t seen)
+                        (push parent-line display-lines)))
+                    (setq parent-pos (car (altodo--line-ancestors))))))))
+          (when (and (memq display-context '(all parents)) effective-multiline)
             (setq display-lines
                   (altodo--add-comment-lines line-num max-line display-lines
                                              seen))))
@@ -3075,15 +3188,17 @@ does not exist matches nothing."
            (and (not (string< date start)) (not (string> date end))))
           (`(within ,days) (and (>= days-diff 0) (<= days-diff days)))
           (`(past ,days) (>= (- days-diff) days))
+          (`(recent ,days) (and (<= days-diff 0) (<= (- days-diff) days)))
           (_ nil))))))
 
 (defun altodo--parse-date-condition (condition-str relative-conditions label)
   "Parse the date condition string CONDITION-STR.
 RELATIVE-CONDITIONS is the list of the names that stand for themselves as
-symbols, such as \"overdue\".  LABEL (\"due\" or \"start\") is used in the error
-message.  Return a symbol, a date string, or a list (before/after/between/
-within/past).  The dates are written in `altodo-date-format'.  Signal an
-error if CONDITION-STR is not a condition or has a date that does not exist."
+symbols, such as \"overdue\".  LABEL (\"due\", \"start\", or \"done\") is used
+in the error message.  Return a symbol, a date string, or a list
+\(before/after/between/within/past/recent).  The dates are written in
+`altodo-date-format'.  Signal an error if CONDITION-STR is not a condition or
+has a date that does not exist."
   (let ((expected (or altodo-date-format "YYYY-MM-DD")))
     (cond
      ((member condition-str relative-conditions) (intern condition-str))
@@ -3106,7 +3221,7 @@ error if CONDITION-STR is not a condition or has a date that does not exist."
             (error "Invalid 'between' date range: %s is after %s"
                    norm-start norm-end))
           (list 'between norm-start norm-end))))
-     ((string-match "^\\(within\\|past\\):\\([0-9]+\\)$" condition-str)
+     ((string-match "^\\(within\\|past\\|recent\\):\\([0-9]+\\)$" condition-str)
       (list (intern (match-string 1 condition-str))
             (string-to-number (match-string 2 condition-str))))
      ((altodo--parse-date condition-str)
@@ -4402,7 +4517,7 @@ of (LEVEL . TEXT) from the outermost ancestor heading to this heading."
           (let ((level (altodo--heading-level)))
             (when (and level (altodo--line-heading-p))
               (let* ((line-start (line-beginning-position))
-                     (is-atx (looking-at "^#+[ \t]+\\(.+\\)$"))
+                     (is-atx (looking-at "^ \\{0,3\\}#+[ \t]+\\(.+\\)$"))
                      (text (string-trim
                             (if is-atx
                                 (match-string-no-properties 1)
@@ -4518,14 +4633,38 @@ leaf section."
          (matched-node (and match (cdr match)))
          (plen (length path)))
     (cond
-     ;; No heading: append to end of buffer.
+     ;; No heading: insert before the first heading (after YAML front matter),
+     ;; or append at end of buffer when no heading exists.
      ((null path)
-      (goto-char (point-max))
-      (unless (bolp) (insert "\n"))
-      (insert task-line "\n")
-      (when comments
-        (insert comments)
-        (unless (bolp) (insert "\n"))))
+      (let ((first-heading (car (altodo--collect-heading-tree))))
+        (if (not first-heading)
+            (progn
+              (goto-char (point-max))
+              (unless (bolp) (insert "\n"))
+              (insert task-line "\n")
+              (when comments
+                (insert comments)
+                (unless (bolp) (insert "\n"))))
+          (let* ((first-h-pos (aref first-heading 2))
+                 (min-pos (or (altodo--yaml-front-matter-end-pos) (point-min)))
+                 (insert-pos first-h-pos))
+            (while (and (> insert-pos min-pos)
+                        (save-excursion
+                          (goto-char insert-pos)
+                          (forward-line -1)
+                          (and (>= (point) min-pos)
+                               (looking-at "^[ \t]*$"))))
+              (goto-char insert-pos)
+              (forward-line -1)
+              (setq insert-pos (point)))
+            (goto-char insert-pos)
+            (let ((had-blank-after (< insert-pos first-h-pos)))
+              (insert task-line "\n")
+              (when comments
+                (insert comments)
+                (unless (bolp) (insert "\n")))
+              (unless had-blank-after
+                (insert "\n")))))))
      ;; Full path matched: insert at end of the leaf heading's direct section.
      ((= matched-len plen)
       (goto-char (aref matched-node 5))
@@ -4659,6 +4798,15 @@ ignores this option."
   :type '(choice (const :tag "Move at once" nil)
                  (natnum :tag "Days since #done")))
 
+(defcustom altodo-move-include-cancelled-without-done nil
+  "When non-nil, move cancelled tasks (`[~]') without `#done' under after-days.
+When `altodo-move-after-days' is set and this option is nil (default), a
+cancelled task without a parseable `#done' tag is skipped.  When non-nil,
+such cancelled tasks are eligible for moving even if `altodo-move-after-days'
+is set."
+  :group 'altodo
+  :type 'boolean)
+
 (defun altodo--line-done-tag-value ()
   "Return the value of the `#done' tag on the current line, or nil.
 Inline code spans are excluded and trailing whitespace or end of line is
@@ -4686,7 +4834,7 @@ as `Z' or `+HH:MM' are converted to the local time zone), a Unix time in
 seconds, or a date in `altodo-date-format'."
   (cond
    ((string-match
-     "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)\\(?:[T ]\\([0-9]\\{2\\}:[0-9]\\{2\\}\\(?::[0-9]\\{2\\}\\)?\\(?:\\.[0-9]+\\)?\\)\\(Z\\|[+-][0-9]\\{2\\}:?[0-9]\\{2\\}\\)\\)?\\'"
+     "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)\\(?:[T ]\\([0-9]\\{2\\}:[0-9]\\{2\\}\\(?::[0-9]\\{2\\}\\)?\\(?:\\.[0-9]+\\)?\\)\\(Z\\|[+-][0-9]\\{2\\}\\(?::?[0-9]\\{2\\}\\)?\\)\\)?\\'"
      value)
     (let ((year (string-to-number (match-string 1 value)))
           (month (string-to-number (match-string 2 value)))
@@ -4730,7 +4878,10 @@ every task up to END must be old enough, otherwise only the task at point."
           (while (and old-enough (< (point) limit))
             (when (altodo--task-p)
               (let ((days (altodo--done-tag-days-ago)))
-                (unless (and days (>= days altodo-move-after-days))
+                (unless (or (and days (>= days altodo-move-after-days))
+                            (and altodo-move-include-cancelled-without-done
+                                 (null days)
+                                 (altodo--line-cancelled-p)))
                   (setq old-enough nil))))
             (forward-line 1))
           old-enough))))
@@ -6229,8 +6380,8 @@ Returns integer (1, 2, 3, ...) if current line is a heading, nil otherwise.
 Supports both ATX (# ## ###) and Setext (=== or ---) syntax."
   (save-excursion
     (beginning-of-line)
-    ;; Check ATX syntax
-    (if (looking-at "^\\(#+\\)[ \t]+")
+    ;; Check ATX syntax (CommonMark 0-3 leading spaces)
+    (if (looking-at "^ \\{0,3\\}\\(#+\\)[ \t]+")
         (length (match-string 1))
       ;; Check Setext syntax (next line).  `forward-line' returns 0 only
       ;; when there is a next line, so no line counting is needed.
@@ -6261,7 +6412,7 @@ once."
               (while (and open (<= level (car (car open))))
                 (setcdr (cdr (cdr (pop open))) line-start))
               (let ((entry
-                     (if (looking-at "^#+[ \t]+\\(.+\\)$")
+                     (if (looking-at "^ \\{0,3\\}#+[ \t]+\\(.+\\)$")
                          (cons (match-string-no-properties 1)
                                (cons (line-beginning-position 2) nil))
                        ;; Setext heading: the range starts after the underline.
@@ -6547,7 +6698,7 @@ level.  Otherwise it is 0."
   (save-excursion
     (save-restriction
       (widen)
-      (goto-char (point-min))
+      (goto-char (or (altodo--yaml-front-matter-end-pos) (point-min)))
       (let ((headings nil)
             (in-fence nil))
         (while (not (eobp))
@@ -6555,7 +6706,7 @@ level.  Otherwise it is 0."
            ((looking-at "^ \\{0,3\\}\\(?:```\\|~~~\\)")
             (setq in-fence (not in-fence)))
            (in-fence)
-           ((looking-at "^\\(#+\\)[ \t]+\\(.+\\)$")
+           ((looking-at "^ \\{0,3\\}\\(#+\\)[ \t]+\\(.+\\)$")
             (push (list (match-string-no-properties 2)
                         (length (match-string 1))
                         (line-beginning-position)
@@ -7108,19 +7259,20 @@ Creates sidebar buffer with filter patterns from .altodo-locals.el."
 
 (defun altodo--get-display-context-option (entry)
   "Return the :display-context of filter ENTRY.
-The value is `all', `heading-only' or `none'.  It defaults to `heading-only'."
+The value is `all', `heading-only', `parents', or `none'.  It defaults to
+`heading-only'."
   (let ((value (if (plist-member entry :display-context)
                    (plist-get entry :display-context)
                  'heading-only)))
     (cond
-     ((memq value '(all heading-only none)) value)
+     ((memq value '(all heading-only parents none)) value)
      ((null value) 'heading-only)
      (t
       ;; A quoted symbol in a configuration file, such as 'all, is the list
       ;; (quote all) after it is read.
       (altodo--report-once
        (list :display-context value)
-       "altodo: ignored the invalid :display-context %S (use all, heading-only or none)"
+       "altodo: ignored the invalid :display-context %S (use all, heading-only, parents or none)"
        value)
       'heading-only))))
 

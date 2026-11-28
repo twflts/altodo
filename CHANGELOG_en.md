@@ -12,7 +12,8 @@ This file follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 - Unified date filters (`due-date:`, `start-date:`, `done-date:`) to target task lines and `///` comment lines only (dates in headings are for highlighting only)
 - Made multi-operand legacy `not:` (e.g. `not:open,done`) and reversed `between:START:END` (`START > END`) compile-time errors
 - Converted offset ISO 8601 `#done` timestamps (`Z` or `±HH:MM`) to local calendar dates before day comparison (eliminating the up-to-1-day UTC offset discrepancy)
-- Updated done-task moving to ignore `#` lines inside fenced code blocks, normalize Setext headings to ATX, and preserve full parent heading hierarchy paths in the done file
+- Updated done-task moving to ignore `#` lines inside fenced code blocks and leading YAML front matter, support 0-3 space indented ATX headings and Setext headings normalized to ATX, preserve full parent heading hierarchy paths in the done file, and place headless tasks before the first heading (right after YAML front matter)
+- Treated unclosed fenced code blocks inside multi-line comments (with no matching closing fence later in the document) as plain comment text so subsequent headings and open tasks are not swallowed
 - `tag:`, `has-any-tag:`, `has-all-tags:` and `tag-value:` of the DSL use the same definition of a tag as the highlighting and the lists of dynamic filters. `#` comes at the beginning of the line or after a space, and the name is letters, digits, `_` and `-`. `tag:java` no longer matches `#java-x`, `x#java`, `(#java)` or `#java` in a URL
 - `person:` and `has-any-person:` of the DSL match the whole name, which goes up to the next space. `person:bob` no longer matches `@bob,`, `@bob.` or `@bob.smith` (it still matches `@Bob`)
 - The persons and the tags of dynamic filters are merged ignoring the case, in the spelling of the first use. `:sort-by "alpha"` also ignores the case
@@ -60,7 +61,10 @@ This file follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 
 ### Added
 
-- DSL extensions: priority level filter `priority:SPEC` (`1`-`3`, `>=2`, etc.), completion date filter `done-date:CONDITION`, and parenthesized logical expressions (e.g. `(open or progress) and text:"a, b"`, precedence `not` > `and` > `or`, max nesting depth 64, fully backward-compatible with legacy `and:`/`or:`/`not:` syntax)
+- DSL extensions: priority level filter `priority:SPEC` (`1`-`3`, `>=2`, etc.), completion date filter `done-date:CONDITION`, past-N-days date condition `recent:N`, and parenthesized logical expressions (e.g. `(open or progress) and text:"a, b"`, precedence `not` > `and` > `or`, max nesting depth 64, fully backward-compatible with legacy `and:`/`or:`/`not:` syntax)
+- Added `:display-context parents` (shows matched tasks, their ancestor tasks, and enclosing headings; omits multi-line comments by default)
+- Added `altodo-move-include-cancelled-without-done` (default `nil`: includes cancelled `[~]` tasks without `#done` when `altodo-move-after-days` is set)
+- Extended `#done` ISO 8601 parsing to accept `±HH` offsets and arbitrary fractional seconds, and optimized `altodo--mask-inline-code` to O(L) with CommonMark odd-backslash escaping
 - Multi-line comment fenced code block continuation: fenced code blocks (`` ``` `` / `~~~`) started at the comment indentation continue across deeper-indented lines, empty lines, and lines starting with state marks until the matching closing fence, with altodo syntax disabled inside
 - Batch move optimization: `altodo-move-all-done-tasks` now collects all movable entries and performs a single atomic write to the done file
 - Mutation testing runner script (`scripts/mutate-elisp.py`)

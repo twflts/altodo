@@ -42,6 +42,9 @@ SECTION_FUNCTIONS: dict[str, tuple[list[str], set[str]]] = {
             "_match_fence_open",
             "_is_fence_close",
             "_is_top_fence_close",
+            "_detect_yaml_front_matter_end",
+            "_build_comment_fence_close_index",
+            "_has_matching_comment_fence_close",
             "parse_document",
         },
     ),
@@ -78,11 +81,18 @@ SECTION_FUNCTIONS: dict[str, tuple[list[str], set[str]]] = {
             "_find_subtree_end",
             "_find_line_unit_end",
             "_dedent_lines",
-            "_range_satisfies_after_days",
-            "extract_movable_entries",
+            "_check_range_after_days",
+            "_extract_movable_with_stats",
             "build_updated_source_lines",
+            "_detect_blank_after_heading_style",
             "_trim_trailing_blank_pos",
             "build_updated_done_lines",
+        },
+    ),
+    "lint": (
+        ["test_parser"],
+        {
+            "lint_document",
         },
     ),
 }
@@ -252,7 +262,7 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="変異体一覧のみ表示する")
     ap.add_argument(
         "--section",
-        choices=["parser", "dsl", "mover", "all"],
+        choices=["parser", "dsl", "mover", "lint", "all"],
         default="all",
         help="対象セクション（既定: all）",
     )
@@ -272,7 +282,9 @@ def main() -> int:
 
     project_root = Path.cwd()
     selected = (
-        ["parser", "dsl", "mover"] if args.section == "all" else [args.section]
+        ["parser", "dsl", "mover", "lint"]
+        if args.section == "all"
+        else [args.section]
     )
     src = (project_root / TARGET_FILE).read_text(encoding="utf-8")
     mutants = _collect_mutants(src, selected)

@@ -43,6 +43,8 @@ __all__ = [
     "MultilineMode",
     "CombineMode",
     "ExitCode",
+    "LintIssue",
+    "SkipStats",
     "INDENT_SIZE",
     "COMMENT_MARKER",
     "FLAG_STAR",
@@ -116,7 +118,8 @@ __all__ = [
     "atomic_write_bytes",
     "plan_move_done",
     "execute_move_done",
-    # Section 6: CLI Entrypoint
+    # Section 6: Lint & CLI Entrypoint
+    "lint_document",
     "main",
 ]
 
@@ -152,8 +155,31 @@ class DisplayContext(str, Enum):
     """filter の表示コンテキスト。"""
 
     HEADING_ONLY = "heading-only"
+    PARENTS = "parents"
     ALL = "all"
     NONE = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class LintIssue:
+    """lint サブコマンドが検出した 1 件の問題。"""
+
+    line_no: int
+    code: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class SkipStats:
+    """move-done で移動されなかった終了タスクの理由別件数。"""
+
+    missing_done: int = 0
+    too_recent: int = 0
+    open_children: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.missing_done + self.too_recent + self.open_children
 
 
 class MultilineMode(str, Enum):
@@ -346,7 +372,7 @@ class HeadingInfo:
     path: tuple[tuple[int, str], ...]
 
 
-@dataclass
+@dataclass(slots=True)
 class LineInfo:
     """1 行分の解析結果。"""
 
@@ -375,12 +401,34 @@ class ParsedDocument:
     newline: str = "\n"
     has_trailing_newline: bool = True
     date_format: str = DEFAULT_DATE_FORMAT
+    has_bom: bool = False
+    unclosed_top_fence_idx: int | None = None
+    unclosed_comment_fences: tuple[int, ...] = ()
+    front_matter_lines: int = 0
 
     def __post_init__(self) -> None:
+        self._masked_raw_cache: dict[int, str] = {}
+        self._masked_body_cache: dict[int, str] = {}
         self._tags_cache: dict[int, list[tuple[str, str | None]]] = {}
         self._persons_cache: dict[int, list[str]] = {}
         self._dates_cache: dict[int, tuple[date | None, date | None]] = {}
         self._done_date_cache: dict[int, date | None] = {}
+
+    def _masked_raw(self, line_idx: int) -> str:
+        cached = self._masked_raw_cache.get(line_idx)
+        if cached is not None:
+            return cached
+        masked = mask_inline_code(self.lines[line_idx].raw)
+        self._masked_raw_cache[line_idx] = masked
+        return masked
+
+    def _masked_body(self, line_idx: int) -> str:
+        cached = self._masked_body_cache.get(line_idx)
+        if cached is not None:
+            return cached
+        masked = mask_inline_code(self.lines[line_idx].body)
+        self._masked_body_cache[line_idx] = masked
+        return masked
 
     def line_tags(self, line_idx: int) -> list[tuple[str, str | None]]:
         """指定行のタグ一覧を返す（タスク行・/// 行のみ対象）。"""
@@ -388,8 +436,8 @@ class ParsedDocument:
         if cached is not None:
             return cached
         info = self.lines[line_idx]
-        if info.kind in (LineKind.TASK, LineKind.COMMENT):
-            result = extract_tags(info.raw)
+        if info.kind in (LineKind.TASK, LineKind.COMMENT) and "#" in info.raw:
+            result = _extract_tags_from_masked(self._masked_raw(line_idx))
         else:
             result = []
         self._tags_cache[line_idx] = result
@@ -401,8 +449,11 @@ class ParsedDocument:
         if cached is not None:
             return cached
         info = self.lines[line_idx]
-        if info.kind in (LineKind.TASK, LineKind.COMMENT):
-            result = extract_persons(info.body)
+        if info.kind in (LineKind.TASK, LineKind.COMMENT) and "@" in info.body:
+            result = [
+                match.group(1)
+                for match in _PERSON_RE.finditer(self._masked_body(line_idx))
+            ]
         else:
             result = []
         self._persons_cache[line_idx] = result
@@ -414,8 +465,10 @@ class ParsedDocument:
         if cached is not None:
             return cached
         info = self.lines[line_idx]
-        if info.kind in (LineKind.TASK, LineKind.COMMENT):
-            result = extract_dates(info.raw, self.date_format)
+        if info.kind in (LineKind.TASK, LineKind.COMMENT) and "->" in info.raw:
+            result = _extract_dates_from_masked(
+                self._masked_raw(line_idx), self.date_format
+            )
         else:
             result = (None, None)
         self._dates_cache[line_idx] = result
@@ -445,10 +498,12 @@ class ParsedDocument:
 # 厳密な行種別正規表現（doc/altodo_spec_compact.md 準拠）
 _TASK_LINE_RE = re.compile(r"^([ ]*)\[([x@w~ ])\](?: (.*)|)$")
 _COMMENT_LINE_RE = re.compile(r"^([ ]*)/// (.*)$")
-_ATX_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$")
+_ATX_HEADING_RE = re.compile(r"^[ ]{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$")
 _SETEXT_UNDERLINE_RE = re.compile(r"^[ ]{0,3}(=+|-+)[ \t]*$")
 _EMPTY_LINE_RE = re.compile(r"^[ \t]*$")
 _FENCE_BODY_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+_YAML_FM_OPEN_RE = re.compile(r"^---[ \t]*$")
+_YAML_FM_CLOSE_RE = re.compile(r"^(?:---|\.\.\.)[ \t]*$")
 _PRIORITY_PREFIX_RE = re.compile(r"(!+) ")
 
 # インライン抽出正規表現
@@ -459,15 +514,19 @@ _PERSON_RE = re.compile(r"(?<![^ \t])@([^ \t\[\]][^ \t]*)(?=$|[ \t])")
 
 # #done タイムスタンプ解析用
 _ISO_OFFSET_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)"
-    r"(Z|[+-]\d{2}:?\d{2})$"
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?"
+    r"(Z|[+-]\d{2}(?::?\d{2})?)$"
 )
 _ISO_NAIVE_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$)"
 )
 _UNIX_TS_RE = re.compile(r"^\d{9,}$")
+_UNSUPPORTED_PCT_RE = re.compile(r"%(?![Ymd%])")
 
 _DATE_FORMAT_CACHE: dict[str, tuple[re.Pattern[str], list[str], str]] = {}
+_DATE_EXTRACT_CACHE: dict[
+    str, tuple[re.Pattern[str], re.Pattern[str], list[str]]
+] = {}
 
 
 def is_strict_int(value: object) -> bool:
@@ -476,10 +535,14 @@ def is_strict_int(value: object) -> bool:
 
 
 def validate_date_format(fmt: str) -> None:
-    """日付書式に %Y・%m・%d が各 1 回含まれることを検証する。"""
+    """日付書式に %Y・%m・%d が各 1 回含まれ、未対応の % 指定子がないことを検証する。"""
     if not isinstance(fmt, str) or not fmt:
         raise CliUsageError("日付書式が空です。")
     cleaned = fmt.replace("%%", "")
+    if _UNSUPPORTED_PCT_RE.search(cleaned):
+        raise CliUsageError(
+            f"日付書式 '{fmt}' に未対応の書式指定子が含まれています（使用可能: %Y・%m・%d・%%）。"
+        )
     counts = {
         spec: cleaned.count(spec) for spec in ("%Y", "%m", "%d")
     }
@@ -557,7 +620,9 @@ def parse_date_with_format(
 def decode_altodo_bytes(
     raw: bytes, source_label: str
 ) -> tuple[list[str], str, bool]:
-    """UTF-8 バイト列を検証・デコードし (行リスト, 改行コード, 末尾改行有無) を返す。"""
+    """UTF-8 バイト列を検証・デコードし (行リスト, 改行コード, 末尾改行有無) を返す（UTF-8 BOM 自動除去）。"""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -570,11 +635,13 @@ def decode_altodo_bytes(
 def split_altodo_text(
     text: str, source_label: str = "<input>"
 ) -> tuple[list[str], str, bool]:
-    """テキストの NUL チェックおよび LF/CRLF のみによる行分割を行う。"""
+    """テキストの NUL チェックおよび LF/CRLF のみによる行分割を行う（先頭 BOM 自動除去）。"""
     if "\x00" in text:
         raise FileOperationError(
             f"{source_label}: NUL 文字 (\\x00) を含むため処理できません。"
         )
+    if text.startswith("\ufeff"):
+        text = text[1:]
     if not text:
         return [], "\n", False
 
@@ -594,8 +661,8 @@ def split_altodo_text(
     return lines, newline, has_trailing_newline
 
 
-def read_altodo_file(path: str) -> tuple[list[str], str, bool]:
-    """ファイルをバイナリ読み込みして UTF-8 / NUL 検証付きで行リストへ変換する。"""
+def _read_altodo_file_with_bom(path: str) -> tuple[list[str], str, bool, bool]:
+    """ファイルを読み込み (行リスト, 改行コード, 末尾改行有無, BOM 有無) を返す。"""
     try:
         with open(path, "rb") as fp:
             raw = fp.read()
@@ -603,41 +670,79 @@ def read_altodo_file(path: str) -> tuple[list[str], str, bool]:
         raise FileOperationError(
             f"{path}: ファイルを読み込めません ({exc.strerror or exc})。"
         ) from exc
-    return decode_altodo_bytes(raw, path)
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    lines, newline, has_trailing = decode_altodo_bytes(raw, path)
+    return lines, newline, has_trailing, has_bom
+
+
+def read_altodo_file(path: str) -> tuple[list[str], str, bool]:
+    """ファイルをバイナリ読み込みして UTF-8 / NUL 検証付きで行リストへ変換する。"""
+    lines, newline, has_trailing, _ = _read_altodo_file_with_bom(path)
+    return lines, newline, has_trailing
 
 
 def mask_inline_code(line: str) -> str:
-    """単一行内の CommonMark インラインコード範囲を同数の半角スペースへ置換する。"""
+    """単一行内の CommonMark インラインコード範囲を O(L) で同数の半角スペースへ置換する。"""
     if "`" not in line:
         return line
-    chars = list(line)
-    n = len(chars)
+
+    # パス 1: 全バッククォート列を収集し、長さ別に位置を索引化する
+    # 直前に奇数個の '\' があるバッククォートは開き記号にしない（CommonMark 準拠）
+    n = len(line)
+    runs: list[tuple[int, int, int, bool]] = []  # (start, end, length, can_open)
+    by_len: dict[int, list[int]] = {}
     i = 0
     while i < n:
-        if chars[i] != "`":
+        if line[i] != "`":
             i += 1
             continue
+        bs = 0
+        k = i - 1
+        while k >= 0 and line[k] == "\\":
+            bs += 1
+            k -= 1
         start = i
-        while i < n and chars[i] == "`":
+        while i < n and line[i] == "`":
             i += 1
         tick_len = i - start
-        # 同じ長さの閉じバッククォート列を後方から探す
-        j = i
-        close_end = -1
-        while j < n:
-            if chars[j] != "`":
-                j += 1
-                continue
-            run_start = j
-            while j < n and chars[j] == "`":
-                j += 1
-            if j - run_start == tick_len:
-                close_end = j
-                break
-        if close_end != -1:
-            for k in range(start, close_end):
-                chars[k] = " "
-            i = close_end
+        if bs % 2 == 1:
+            # 先頭 1 文字のみエスケープ扱い（閉じ記号候補として 1 連を登録し、残りがあれば開き可能）
+            run_idx = len(runs)
+            runs.append((start, start + 1, 1, False))
+            by_len.setdefault(1, []).append(run_idx)
+            if tick_len > 1:
+                run_idx2 = len(runs)
+                runs.append((start + 1, i, tick_len - 1, True))
+                by_len.setdefault(tick_len - 1, []).append(run_idx2)
+        else:
+            run_idx = len(runs)
+            runs.append((start, i, tick_len, True))
+            by_len.setdefault(tick_len, []).append(run_idx)
+
+    # パス 2: 長さ別の単調ポインタで O(L) マッチング
+    chars = list(line)
+    ptrs: dict[int, int] = {length: 0 for length in by_len}
+    r_idx = 0
+    num_runs = len(runs)
+    while r_idx < num_runs:
+        start, _end, tick_len, can_open = runs[r_idx]
+        if not can_open:
+            r_idx += 1
+            continue
+        positions = by_len[tick_len]
+        p = ptrs[tick_len]
+        pos_len = len(positions)
+        while p < pos_len and positions[p] <= r_idx:
+            p += 1
+        ptrs[tick_len] = p
+        if p < pos_len:
+            close_run_idx = positions[p]
+            close_end = runs[close_run_idx][1]
+            for pos in range(start, close_end):
+                chars[pos] = " "
+            r_idx = close_run_idx + 1
+        else:
+            r_idx += 1
     return "".join(chars)
 
 
@@ -662,11 +767,8 @@ def parse_flags(rest: str) -> tuple[bool, int]:
     return has_star, priority
 
 
-def extract_tags(line: str) -> list[tuple[str, str | None]]:
-    """行（インラインコード外）から (name, value_or_none) のタグ一覧を抽出する。"""
-    if "#" not in line:
-        return []
-    masked = mask_inline_code(line)
+def _extract_tags_from_masked(masked: str) -> list[tuple[str, str | None]]:
+    """マスク済み行文字列からタグ一覧を抽出する。"""
     tags: list[tuple[str, str | None]] = []
     for match in _TAG_RE.finditer(masked):
         name = match.group(1)
@@ -679,6 +781,13 @@ def extract_tags(line: str) -> list[tuple[str, str | None]]:
         else:
             tags.append((name, None))
     return tags
+
+
+def extract_tags(line: str) -> list[tuple[str, str | None]]:
+    """行（インラインコード外）から (name, value_or_none) のタグ一覧を抽出する。"""
+    if "#" not in line:
+        return []
+    return _extract_tags_from_masked(mask_inline_code(line))
 
 
 def extract_done_tag_value(
@@ -699,16 +808,26 @@ def extract_persons(body: str) -> list[str]:
     return [match.group(1) for match in _PERSON_RE.finditer(masked)]
 
 
-def extract_dates(
-    line: str, fmt: str = DEFAULT_DATE_FORMAT
-) -> tuple[date | None, date | None]:
-    """行（インラインコード外）から (開始日, 期日) を抽出する。"""
-    if "->" not in line:
-        return None, None
-    masked = mask_inline_code(line)
+def _get_date_extract_regexes(
+    fmt: str,
+) -> tuple[re.Pattern[str], re.Pattern[str], list[str]]:
+    """開始日・期日抽出用の正規表現を事前コンパイルしてキャッシュする。"""
+    cached = _DATE_EXTRACT_CACHE.get(fmt)
+    if cached is not None:
+        return cached
     _, order, date_pat = compile_date_format_regex(fmt)
-    start_re = re.compile(rf"(?:^| ){date_pat} ->(?= |$)")
-    due_re = re.compile(rf"(?:^| )-> {date_pat}(?= |$)")
+    start_re = re.compile(rf"(?:^|[ \t]){date_pat} ->(?=$|[ \t])")
+    due_re = re.compile(rf"(?:^|[ \t])-> {date_pat}(?=$|[ \t])")
+    result = (start_re, due_re, order)
+    _DATE_EXTRACT_CACHE[fmt] = result
+    return result
+
+
+def _extract_dates_from_masked(
+    masked: str, fmt: str
+) -> tuple[date | None, date | None]:
+    """マスク済み行文字列から (開始日, 期日) を抽出する。"""
+    start_re, due_re, order = _get_date_extract_regexes(fmt)
 
     start_date: date | None = None
     for match in start_re.finditer(masked):
@@ -727,6 +846,15 @@ def extract_dates(
     return start_date, due_date
 
 
+def extract_dates(
+    line: str, fmt: str = DEFAULT_DATE_FORMAT
+) -> tuple[date | None, date | None]:
+    """行（インラインコード外）から (開始日, 期日) を抽出する。"""
+    if "->" not in line:
+        return None, None
+    return _extract_dates_from_masked(mask_inline_code(line), fmt)
+
+
 def resolve_done_date(
     value: str, fmt: str = DEFAULT_DATE_FORMAT
 ) -> date | None:
@@ -734,18 +862,27 @@ def resolve_done_date(
     if not value:
         return None
 
-    # (1) オフセット付き ISO 8601 (Z / ±HH:MM / ±HHMM)
+    # (1) オフセット付き ISO 8601 (Z / ±HH:MM / ±HHMM / ±HH、任意桁数の小数秒対応)
     m_off = _ISO_OFFSET_RE.match(value)
     if m_off:
-        date_part, time_part, tz_part = m_off.groups()
+        date_part, time_part, frac_part, tz_part = m_off.groups()
+        if frac_part is not None:
+            # Python 3.10 互換のため小数秒を 6 桁（マイクロ秒）へ正規化する
+            frac_norm = "." + frac_part[:6].ljust(6, "0")
+        else:
+            frac_norm = ""
         if tz_part == "Z":
             tz_norm = "+00:00"
+        elif len(tz_part) == 3:
+            tz_norm = f"{tz_part}:00"
         elif ":" not in tz_part:
             tz_norm = f"{tz_part[:3]}:{tz_part[3:]}"
         else:
             tz_norm = tz_part
         try:
-            dt = datetime.fromisoformat(f"{date_part}T{time_part}{tz_norm}")
+            dt = datetime.fromisoformat(
+                f"{date_part}T{time_part}{frac_norm}{tz_norm}"
+            )
             return dt.astimezone().date()
         except (ValueError, OverflowError, OSError):
             return None
@@ -818,34 +955,106 @@ def _is_top_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
     return _is_fence_close(line[lead:], fence_char, fence_len)
 
 
+def _detect_yaml_front_matter_lines(lines: list[str]) -> int:
+    """文書先頭に YAML front matter（--- 〜 ---/...）がある場合、その行数（閉じ行の次インデックス）を返す。"""
+    if not lines or not _YAML_FM_OPEN_RE.match(lines[0]):
+        return 0
+    for idx in range(1, len(lines)):
+        if _YAML_FM_CLOSE_RE.match(lines[idx]):
+            return idx + 1
+    return 0
+
+
+def _build_comment_fence_close_index(
+    lines: list[str],
+) -> dict[tuple[int, str], list[tuple[int, int]]]:
+    """インデント 4 以上の閉じフェンス候補を (indent, char) -> [(line_idx, fence_len)] で前計算する。"""
+    index: dict[tuple[int, str], list[tuple[int, int]]] = {}
+    for idx, raw in enumerate(lines):
+        lead = _leading_spaces(raw)
+        if lead < INDENT_SIZE or lead >= len(raw):
+            continue
+        ch = raw[lead]
+        if ch not in ("`", "~"):
+            continue
+        k = lead
+        n = len(raw)
+        while k < n and raw[k] == ch:
+            k += 1
+        flen = k - lead
+        if flen >= 3 and raw[k:].strip(" \t") == "":
+            index.setdefault((lead, ch), []).append((idx, flen))
+    return index
+
+
+def _has_matching_comment_fence_close(
+    close_index: dict[tuple[int, str], list[tuple[int, int]]],
+    start_idx: int,
+    indent: int,
+    fence_char: str,
+    fence_len: int,
+) -> bool:
+    """start_idx より後に対応するコメント内終了フェンスが存在するか判定する。"""
+    candidates = close_index.get((indent, fence_char))
+    if not candidates:
+        return False
+    # 二分探索で start_idx より後の最初の候補から確認
+    lo, hi = 0, len(candidates)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if candidates[mid][0] <= start_idx:
+            lo = mid + 1
+        else:
+            hi = mid
+    for j in range(lo, len(candidates)):
+        if candidates[j][1] >= fence_len:
+            return True
+    return False
+
+
 def parse_document(
     lines: list[str],
     *,
     newline: str = "\n",
     has_trailing_newline: bool = True,
     date_format: str = DEFAULT_DATE_FORMAT,
+    has_bom: bool = False,
 ) -> ParsedDocument:
     """行リストを 1 パス O(N) で解析し ParsedDocument を構築する。"""
     validate_date_format(date_format)
     n = len(lines)
     line_infos: list[LineInfo] = []
 
+    # 先頭 YAML front matter 範囲（偽の Setext 見出し誤認を防止）
+    front_matter_lines = _detect_yaml_front_matter_lines(lines)
+
     # トップレベルコードブロック状態
     top_fence: tuple[str, int] | None = None
+    top_fence_start_idx: int | None = None
 
     # 複数行コメント状態
     comment_owner_idx: int | None = None
     comment_indent: int | None = None
     comment_fence: tuple[str, int] | None = None
+    comment_close_index: dict[tuple[int, str], list[tuple[int, int]]] | None = None
+    unclosed_comment_fences: list[int] = []
 
     # 1 パス目: 行種別・複数行コメント範囲・コードブロック判定
     for idx, raw in enumerate(lines):
         lead = _leading_spaces(raw)
 
+        # YAML front matter 内はタスク・見出し・コードブロックとして解釈しない
+        if idx < front_matter_lines:
+            line_infos.append(
+                LineInfo(line_idx=idx, raw=raw, kind=LineKind.OTHER, indent=lead, body=raw)
+            )
+            continue
+
         # トップレベルフェンス継続中
         if top_fence is not None:
             if _is_top_fence_close(raw, top_fence[0], top_fence[1]):
                 top_fence = None
+                top_fence_start_idx = None
             line_infos.append(
                 LineInfo(line_idx=idx, raw=raw, kind=LineKind.CODE_BLOCK, indent=lead)
             )
@@ -885,6 +1094,7 @@ def parse_document(
             opened = _match_fence_open(raw[lead:])
             if opened is not None:
                 top_fence = opened
+                top_fence_start_idx = idx
                 comment_owner_idx = None
                 comment_indent = None
                 comment_fence = None
@@ -951,9 +1161,22 @@ def parse_document(
             and (len(raw) == comment_indent or raw[comment_indent] != "\t")
         ):
             opened_inner = _match_fence_open(raw[comment_indent:])
-            in_fence = opened_inner is not None
+            in_fence = False
             if opened_inner is not None:
-                comment_fence = opened_inner
+                # 閉じフェンスが無い未閉じコメントフェンスは後続巻き込み防止のため通常行扱いとする
+                if comment_close_index is None:
+                    comment_close_index = _build_comment_fence_close_index(lines)
+                if _has_matching_comment_fence_close(
+                    comment_close_index,
+                    idx,
+                    comment_indent,
+                    opened_inner[0],
+                    opened_inner[1],
+                ):
+                    comment_fence = opened_inner
+                    in_fence = True
+                else:
+                    unclosed_comment_fences.append(idx)
             line_infos.append(
                 LineInfo(
                     line_idx=idx,
@@ -1008,9 +1231,9 @@ def parse_document(
             )
         )
 
-    # Setext 見出し検出（OTHER 行の直後に =+ または -+ のみの行が続く場合）
+    # Setext 見出し検出（YAML front matter 外の OTHER 行直後に =+ / -+ のみ行が続く場合）
     setext_levels: dict[int, int] = {}
-    idx = 0
+    idx = front_matter_lines
     while idx + 1 < n:
         cur = line_infos[idx]
         nxt = line_infos[idx + 1]
@@ -1139,6 +1362,10 @@ def parse_document(
         newline=newline,
         has_trailing_newline=has_trailing_newline,
         date_format=date_format,
+        has_bom=has_bom,
+        unclosed_top_fence_idx=top_fence_start_idx if top_fence is not None else None,
+        unclosed_comment_fences=tuple(unclosed_comment_fences),
+        front_matter_lines=front_matter_lines,
     )
 
 
@@ -1268,6 +1495,11 @@ def _compile_date_condition(
         n_str = cond_str[len("within:") :]
         days = _parse_non_neg_int(n_str, f"{kind}-date:within")
         return lambda target, d=days: 0 <= (target - today).days <= d
+
+    if cond_str.startswith("recent:"):
+        n_str = cond_str[len("recent:") :]
+        days = _parse_non_neg_int(n_str, f"{kind}-date:recent")
+        return lambda target, d=days: 0 <= (today - target).days <= d
 
     if cond_str.startswith("past:"):
         n_str = cond_str[len("past:") :]
@@ -2179,6 +2411,14 @@ def compute_display_lines(
     if context == DisplayContext.NONE:
         return sorted(display_set)
 
+    # --context parents: マッチ行の祖先タスク行をルートまで辿って追加する
+    if context == DisplayContext.PARENTS:
+        for idx in matched_indices:
+            parent_idx = doc.lines[idx].parent_task_idx
+            while parent_idx is not None and parent_idx not in display_set:
+                display_set.add(parent_idx)
+                parent_idx = doc.lines[parent_idx].parent_task_idx
+
     # 親見出し行・Setext 下線行・見出し前後の区切り空行を追加
     added_headings: set[int] = set()
     for idx in matched_indices:
@@ -2217,10 +2457,8 @@ def compute_display_lines(
         start_pos += 1
     sorted_indices = sorted_indices[start_pos:]
 
-    # 連続する空行を 1 行に圧縮（ただし --context all の複数行コメント内は除外しないが
-    # 複数行コメント内の M スペース行やコードブロック内空行は LineKind.MULTILINE_COMMENT のため
-    # LineKind.EMPTY とは区別され自動的に保持される）
-    if context == DisplayContext.HEADING_ONLY:
+    # 連続する空行を 1 行に圧縮（all モードでは複数行コメント等の空行をそのまま保持する）
+    if context in (DisplayContext.HEADING_ONLY, DisplayContext.PARENTS):
         collapsed: list[int] = []
         prev_empty = False
         for idx in sorted_indices:
@@ -2297,6 +2535,12 @@ class MovePlan:
     new_done_lines: tuple[str, ...]
     source_newline: str
     done_newline: str
+    source_has_trailing_newline: bool = True
+    source_has_bom: bool = False
+    done_has_bom: bool = False
+    source_stat_sig: tuple[int, int, int] | None = None
+    done_stat_sig: tuple[int, int, int] | None = None
+    skip_stats: SkipStats = SkipStats()
 
 
 def validate_done_suffix(suffix: str) -> str:
@@ -2408,6 +2652,11 @@ def validate_move_preconditions(
         raise MovePreconditionError(
             f"{source_path}: 書き込み権限がありません。"
         )
+    source_parent = os.path.dirname(real_source) or "."
+    if not _is_writable_dir(source_parent):
+        raise MovePreconditionError(
+            f"{source_path}: 親ディレクトリへの書き込み権限がありません。"
+        )
 
     # done ファイル名ガード
     if not allow_done_file:
@@ -2437,6 +2686,11 @@ def validate_move_preconditions(
         if not _is_readable_file(real_done) or not _is_writable_file(real_done):
             raise MovePreconditionError(
                 f"{done_path}: 読み書き権限がありません。"
+            )
+        done_parent = os.path.dirname(real_done) or "."
+        if not _is_writable_dir(done_parent):
+            raise MovePreconditionError(
+                f"{done_path}: 親ディレクトリへの書き込み権限がありません。"
             )
         done_exists = True
     else:
@@ -2527,36 +2781,71 @@ def _dedent_lines(raw_lines: list[str], strip_spaces: int) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _check_range_after_days(
+    doc: ParsedDocument,
+    start_idx: int,
+    end_idx: int,
+    after_days: int,
+    today: date,
+    *,
+    include_cancelled_without_done: bool = False,
+) -> str | None:
+    """範囲内の全タスクが after_days を満たすなら None、不成立なら理由 ('missing_done' / 'too_recent') を返す。"""
+    for idx in range(start_idx, end_idx + 1):
+        info = doc.lines[idx]
+        if info.kind != LineKind.TASK:
+            continue
+        done_date = doc.line_done_date(idx)
+        if done_date is None:
+            if (
+                include_cancelled_without_done
+                and info.state == TaskState.CANCELLED
+            ):
+                continue
+            return "missing_done"
+        if (today - done_date).days < after_days:
+            return "too_recent"
+    return None
+
+
 def _range_satisfies_after_days(
     doc: ParsedDocument,
     start_idx: int,
     end_idx: int,
     after_days: int,
     today: date,
+    *,
+    include_cancelled_without_done: bool = False,
 ) -> bool:
     """範囲内の全タスク行が #done を持ち、基準日から after_days 日以上前か判定する。"""
-    for idx in range(start_idx, end_idx + 1):
-        if doc.lines[idx].kind != LineKind.TASK:
-            continue
-        done_date = doc.line_done_date(idx)
-        if done_date is None:
-            return False
-        if (today - done_date).days < after_days:
-            return False
-    return True
+    return (
+        _check_range_after_days(
+            doc,
+            start_idx,
+            end_idx,
+            after_days,
+            today,
+            include_cancelled_without_done=include_cancelled_without_done,
+        )
+        is None
+    )
 
 
-def extract_movable_entries(
+def _extract_movable_with_stats(
     doc: ParsedDocument,
     *,
     unit: MoveUnit = MoveUnit.SUBTREE,
     after_days: int | None = None,
     today: date | None = None,
-) -> list[MovableEntry]:
-    """文書から移動条件を満たすエントリ一覧を抽出する（純粋ロジック）。"""
+    include_cancelled_without_done: bool = False,
+) -> tuple[list[MovableEntry], SkipStats]:
+    """移動対象エントリ一覧とスキップ理由別件数を返す（純粋ロジック）。"""
     validate_after_days(after_days)
     ref_today = today if today is not None else date.today()
     entries: list[MovableEntry] = []
+    skipped_missing_done = 0
+    skipped_too_recent = 0
+    skipped_open_children = 0
     n = len(doc.lines)
     i = 0
 
@@ -2578,13 +2867,25 @@ def extract_movable_entries(
                 if doc.lines[k].kind == LineKind.TASK
             )
             if not all_finished:
+                skipped_open_children += 1
                 i = end_idx + 1
                 continue
-            if after_days is not None and not _range_satisfies_after_days(
-                doc, i, end_idx, after_days, ref_today
-            ):
-                i = end_idx + 1
-                continue
+            if after_days is not None:
+                reason = _check_range_after_days(
+                    doc,
+                    i,
+                    end_idx,
+                    after_days,
+                    ref_today,
+                    include_cancelled_without_done=include_cancelled_without_done,
+                )
+                if reason is not None:
+                    if reason == "missing_done":
+                        skipped_missing_done += 1
+                    else:
+                        skipped_too_recent += 1
+                    i = end_idx + 1
+                    continue
             raw_slice = [doc.lines[k].raw for k in range(i, end_idx + 1)]
             entries.append(
                 MovableEntry(
@@ -2597,11 +2898,22 @@ def extract_movable_entries(
             i = end_idx + 1
         else:
             end_idx = _find_line_unit_end(doc, i)
-            if after_days is not None and not _range_satisfies_after_days(
-                doc, i, i, after_days, ref_today
-            ):
-                i = end_idx + 1
-                continue
+            if after_days is not None:
+                reason = _check_range_after_days(
+                    doc,
+                    i,
+                    i,
+                    after_days,
+                    ref_today,
+                    include_cancelled_without_done=include_cancelled_without_done,
+                )
+                if reason is not None:
+                    if reason == "missing_done":
+                        skipped_missing_done += 1
+                    else:
+                        skipped_too_recent += 1
+                    i = end_idx + 1
+                    continue
             raw_slice = [doc.lines[k].raw for k in range(i, end_idx + 1)]
             entries.append(
                 MovableEntry(
@@ -2613,20 +2925,62 @@ def extract_movable_entries(
             )
             i = end_idx + 1
 
+    return entries, SkipStats(
+        missing_done=skipped_missing_done,
+        too_recent=skipped_too_recent,
+        open_children=skipped_open_children,
+    )
+
+
+def extract_movable_entries(
+    doc: ParsedDocument,
+    *,
+    unit: MoveUnit = MoveUnit.SUBTREE,
+    after_days: int | None = None,
+    today: date | None = None,
+    include_cancelled_without_done: bool = False,
+) -> list[MovableEntry]:
+    """文書から移動条件を満たすエントリ一覧を抽出する（純粋ロジック）。"""
+    entries, _ = _extract_movable_with_stats(
+        doc,
+        unit=unit,
+        after_days=after_days,
+        today=today,
+        include_cancelled_without_done=include_cancelled_without_done,
+    )
     return entries
 
 
 def build_updated_source_lines(
     source_lines: list[str], entries: list[MovableEntry]
 ) -> list[str]:
-    """移動対象エントリの範囲を除いた元ファイルの新しい行リストを構築する。"""
+    """移動対象エントリの範囲を除いた元ファイルの新しい行リストを構築する。
+
+    削除によって隣接した連続空行の蓄積を防ぐため、削除箇所を跨いで連続した空行は 1 行に整える。
+    """
     if not entries:
         return list(source_lines)
     removed: set[int] = set()
     for entry in entries:
         for idx in range(entry.start_idx, entry.end_idx + 1):
             removed.add(idx)
-    return [line for idx, line in enumerate(source_lines) if idx not in removed]
+
+    result: list[str] = []
+    skipped_since_last = False
+    for idx, line in enumerate(source_lines):
+        if idx in removed:
+            skipped_since_last = True
+            continue
+        if (
+            skipped_since_last
+            and line.strip() == ""
+            and result
+            and result[-1].strip() == ""
+        ):
+            continue
+        result.append(line)
+        skipped_since_last = False
+    return result
 
 
 class _NewHeadingNode:
@@ -2664,6 +3018,7 @@ def _render_new_tree(
     roots: dict[tuple[int, str], _NewHeadingNode],
     *,
     leading_blank: bool,
+    blank_after_heading: bool = False,
 ) -> list[str]:
     """新規見出しツリーを ATX 形式の行リストへ展開する。"""
     out: list[str] = []
@@ -2675,13 +3030,25 @@ def _render_new_tree(
         elif is_first_top and leading_blank:
             out.append("")
         out.append(f"{'#' * node.level} {node.text}")
-        out.extend(node.lines)
+        if node.lines:
+            if blank_after_heading:
+                out.append("")
+            out.extend(node.lines)
         for child in node.children.values():
             _walk(child, False)
 
     for idx, root in enumerate(roots.values()):
         _walk(root, idx == 0)
     return out
+
+
+def _detect_blank_after_heading_style(done_doc: ParsedDocument) -> bool:
+    """既存 done ファイルで見出し直後に空行を置くスタイルが使われているか判定する。"""
+    n = len(done_doc.lines)
+    for h in done_doc.headings:
+        if h.content_start < n and done_doc.lines[h.content_start].kind == LineKind.EMPTY:
+            return True
+    return False
 
 
 def _trim_trailing_blank_pos(lines: list[str], limit_idx: int, min_idx: int) -> int:
@@ -2703,6 +3070,7 @@ def build_updated_done_lines(
         return list(done_lines)
 
     done_doc = parse_document(done_lines, date_format=date_format)
+    blank_after_heading = _detect_blank_after_heading_style(done_doc)
     # 同一見出しパスが重複する場合は最初に出現した見出しを採用する
     path_to_heading: dict[tuple[tuple[int, str], ...], HeadingInfo] = {}
     for heading in done_doc.headings:
@@ -2712,13 +3080,13 @@ def build_updated_done_lines(
     direct_inserts: dict[int, list[str]] = {}
     sub_trees: dict[int, dict[tuple[int, str], _NewHeadingNode]] = {}
     new_root_tree: dict[tuple[int, str], _NewHeadingNode] = {}
-    tail_headless: list[str] = []
+    headless_lines: list[str] = []
 
     for entry in entries:
         target_path = entry.heading_path
         entry_lines = list(entry.lines)
         if not target_path:
-            tail_headless.extend(entry_lines)
+            headless_lines.extend(entry_lines)
             continue
 
         matched_heading: HeadingInfo | None = None
@@ -2741,9 +3109,21 @@ def build_updated_done_lines(
             _add_to_new_tree(new_root_tree, target_path, entry_lines)
 
     # 挿入位置ごとに挿入イベントを登録:
-    # 同一位置に複数見出しが重なる場合、内側（index 大）の direct_inserts を先に、
-    # 続いて内側から外側（index 大→小）の sub_trees を配置する
+    # kind -1: 見出しなし領域への挿入（最初の見出し直前）
+    # kind  0: direct_inserts（内側優先）
+    # kind  1: sub_trees（内側優先）
     pos_events: dict[int, list[tuple[int, int, list[str] | dict[tuple[int, str], _NewHeadingNode]]]] = {}
+
+    trailing_headless: list[str] = []
+    if headless_lines:
+        if done_doc.headings:
+            first_h_line = done_doc.headings[0].line_idx
+            h_pos = _trim_trailing_blank_pos(
+                done_lines, first_h_line, done_doc.front_matter_lines
+            )
+            pos_events.setdefault(h_pos, []).append((-1, 0, headless_lines))
+        else:
+            trailing_headless = headless_lines
 
     for h_idx, lines_to_add in direct_inserts.items():
         h = done_doc.headings[h_idx]
@@ -2768,7 +3148,12 @@ def build_updated_done_lines(
             return
         events.sort(key=lambda item: (item[0], item[1]))
         for kind, _order, payload in events:
-            if kind == 0:
+            if kind == -1:
+                result.extend(payload)  # type: ignore[arg-type]
+                # pos は最初の見出し行以下のため必ず範囲内。次行が非空（見出し）なら区切り空行を挟む
+                if done_lines[pos].strip() != "":
+                    result.append("")
+            elif kind == 0:
                 result.extend(payload)  # type: ignore[arg-type]
             else:
                 # 親見出し行が必ず既に出力済みのため result は非空
@@ -2777,6 +3162,7 @@ def build_updated_done_lines(
                     _render_new_tree(
                         payload,  # type: ignore[arg-type]
                         leading_blank=need_blank,
+                        blank_after_heading=blank_after_heading,
                     )
                 )
 
@@ -2785,34 +3171,65 @@ def build_updated_done_lines(
         result.append(done_lines[idx])
     _flush_pos(n)
 
+    # 既存 done に見出しがない場合、見出しなしタスクは新規見出しより前（見出しなし領域）に置く
+    if trailing_headless:
+        result.extend(trailing_headless)
+
     if new_root_tree:
         need_blank = bool(result) and result[-1].strip() != ""
         result.extend(
-            _render_new_tree(new_root_tree, leading_blank=need_blank)
+            _render_new_tree(
+                new_root_tree,
+                leading_blank=need_blank,
+                blank_after_heading=blank_after_heading,
+            )
         )
-
-    if tail_headless:
-        result.extend(tail_headless)
 
     return result
 
 
-def serialize_lines(lines: tuple[str, ...] | list[str], newline: str) -> bytes:
-    """行リストを指定改行コードの UTF-8 バイト列へ変換する（非空時は末尾改行を保証）。"""
+def serialize_lines(
+    lines: tuple[str, ...] | list[str],
+    newline: str,
+    *,
+    trailing_newline: bool = True,
+    has_bom: bool = False,
+) -> bytes:
+    """行リストを指定改行コードの UTF-8 バイト列へ変換する。"""
+    prefix = b"\xef\xbb\xbf" if has_bom else b""
     if not lines:
-        return b""
-    return (newline.join(lines) + newline).encode("utf-8")
+        return prefix
+    body = newline.join(lines) + (newline if trailing_newline else "")
+    return prefix + body.encode("utf-8")
+
+
+def _file_stat_sig(path: str) -> tuple[int, int, int] | None:
+    """同時編集検知用のファイル指紋 (st_mtime_ns, st_size, st_ino) を返す。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _current_umask() -> int:
+    """現在のプロセス umask 値を取得する。"""
+    u = os.umask(0o022)
+    os.umask(u)
+    return u
 
 
 def atomic_write_bytes(real_path: str, data: bytes) -> None:
     """実体ファイルと同一ディレクトリへ一時ファイルを作成し fsync + os.replace で原子的に置換する。"""
     dir_path = os.path.dirname(real_path) or "."
-    existing_mode: int | None = None
+    target_mode: int
     if os.path.exists(real_path):
         try:
-            existing_mode = stat.S_IMODE(os.stat(real_path).st_mode)
+            target_mode = stat.S_IMODE(os.stat(real_path).st_mode)
         except OSError:
-            existing_mode = None
+            target_mode = 0o666 & ~_current_umask()
+    else:
+        target_mode = 0o666 & ~_current_umask()
 
     tmp_path: str | None = None
     try:
@@ -2826,8 +3243,7 @@ def atomic_write_bytes(real_path: str, data: bytes) -> None:
             fp.write(data)
             fp.flush()
             os.fsync(fp.fileno())
-        if existing_mode is not None:
-            os.chmod(tmp_path, existing_mode)
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, real_path)
         tmp_path = None
     except OSError as exc:
@@ -2852,6 +3268,7 @@ def plan_move_done(
     date_format: str = DEFAULT_DATE_FORMAT,
     today: date | None = None,
     allow_done_file: bool = False,
+    include_cancelled_without_done: bool = False,
 ) -> MovePlan:
     """事前検証とメモリ上の移動計画構築を実行する（ファイル書き込みは行わない）。"""
     validate_date_format(date_format)
@@ -2870,18 +3287,25 @@ def plan_move_done(
         allow_done_file=allow_done_file,
     )
 
-    src_lines, src_nl, src_trailing = read_altodo_file(real_source)
+    source_sig = _file_stat_sig(real_source)
+    done_sig = _file_stat_sig(real_done) if done_exists else None
+
+    src_lines, src_nl, src_trailing, src_bom = _read_altodo_file_with_bom(
+        real_source
+    )
     src_doc = parse_document(
         src_lines,
         newline=src_nl,
         has_trailing_newline=src_trailing,
         date_format=date_format,
+        has_bom=src_bom,
     )
-    entries = extract_movable_entries(
+    entries, skip_stats = _extract_movable_with_stats(
         src_doc,
         unit=unit,
         after_days=after_days,
         today=today,
+        include_cancelled_without_done=include_cancelled_without_done,
     )
 
     if not entries:
@@ -2895,13 +3319,20 @@ def plan_move_done(
             new_source_lines=tuple(src_lines),
             new_done_lines=(),
             source_newline=src_nl,
-            done_newline="\n",
+            done_newline=src_nl,
+            source_has_trailing_newline=src_trailing,
+            source_has_bom=src_bom,
+            done_has_bom=src_bom,
+            source_stat_sig=source_sig,
+            done_stat_sig=done_sig,
+            skip_stats=skip_stats,
         )
 
     if done_exists:
-        done_lines, done_nl, _ = read_altodo_file(real_done)
+        done_lines, done_nl, _, done_bom = _read_altodo_file_with_bom(real_done)
     else:
-        done_lines, done_nl = [], "\n"
+        # 新規 done ファイルは元ファイルの改行コードおよび BOM を引き継ぐ
+        done_lines, done_nl, done_bom = [], src_nl, src_bom
 
     new_done_lines = build_updated_done_lines(
         done_lines, entries, date_format=date_format
@@ -2919,6 +3350,12 @@ def plan_move_done(
         new_done_lines=tuple(new_done_lines),
         source_newline=src_nl,
         done_newline=done_nl,
+        source_has_trailing_newline=src_trailing,
+        source_has_bom=src_bom,
+        done_has_bom=done_bom,
+        source_stat_sig=source_sig,
+        done_stat_sig=done_sig,
+        skip_stats=skip_stats,
     )
 
 
@@ -2930,8 +3367,34 @@ def execute_move_done(
     if count == 0 or dry_run:
         return count
 
-    done_bytes = serialize_lines(plan.new_done_lines, plan.done_newline)
-    source_bytes = serialize_lines(plan.new_source_lines, plan.source_newline)
+    # 同時編集検知: 読み込み後に元ファイルまたは done ファイルが外部変更されていれば中止
+    if plan.source_stat_sig is not None:
+        current_src_sig = _file_stat_sig(plan.real_source_path)
+        if current_src_sig != plan.source_stat_sig:
+            raise FileOperationError(
+                f"{plan.source_path}: 読み込み後に外部から変更されたため移動を中止しました。",
+                hint="編集を保存し終えてから再実行してください。",
+            )
+    if plan.done_exists and plan.done_stat_sig is not None:
+        current_done_sig = _file_stat_sig(plan.real_done_path)
+        if current_done_sig != plan.done_stat_sig:
+            raise FileOperationError(
+                f"{plan.done_path}: 読み込み後に外部から変更されたため移動を中止しました。",
+                hint="done ファイルの編集が完了してから再実行してください。",
+            )
+
+    done_bytes = serialize_lines(
+        plan.new_done_lines,
+        plan.done_newline,
+        trailing_newline=True,
+        has_bom=plan.done_has_bom,
+    )
+    source_bytes = serialize_lines(
+        plan.new_source_lines,
+        plan.source_newline,
+        trailing_newline=plan.source_has_trailing_newline,
+        has_bom=plan.source_has_bom,
+    )
 
     # ステップ 3: done ファイル更新（失敗時は両ファイル無変更）
     atomic_write_bytes(plan.real_done_path, done_bytes)
@@ -2951,9 +3414,148 @@ def execute_move_done(
 
 
 # ============================================================================
-# Section 6: CLI Entrypoint
-# argparse 引数解析、move-done / filter サブコマンド実行、main()。
+# Section 6: Lint & CLI Entrypoint
+# 構文・整合性チェック (lint)、argparse 引数解析、サブコマンド実行、main()。
 # ============================================================================
+
+
+_SUSPECT_UPPER_TASK_RE = re.compile(r"^[ ]*\[[XAW]\](?: |$)")
+_SUSPECT_NOSPACE_TASK_RE = re.compile(r"^[ ]*\[[x@w~ ]\][^( \t]")
+_SUSPECT_TAB_TASK_RE = re.compile(r"^[ ]*\t+[ ]*(?:\[[x@w~ ]\]|///)")
+_AMBIGUOUS_SPACE_PAT_RE = re.compile(
+    r"\s+(?:and|or)\s+(?:not\s+)?(?:"
+    + "|".join(f"{p}:" for p in sorted(ARG_PATTERNS, key=len, reverse=True))
+    + "|(?:"
+    + "|".join(sorted(SIMPLE_PATTERNS, key=len, reverse=True))
+    + r")(?=$|\s|\)))"
+)
+
+
+def lint_document(doc: ParsedDocument) -> list[LintIssue]:
+    """ParsedDocument の構文・整合性の問題（8 種）を 1 パス O(N) で検出する。"""
+    issues: list[LintIssue] = []
+
+    if doc.unclosed_top_fence_idx is not None:
+        issues.append(
+            LintIssue(
+                line_no=doc.unclosed_top_fence_idx + 1,
+                code="unclosed-code-fence",
+                message="トップレベルのコードフェンスが閉じられていません。",
+            )
+        )
+    for cf_idx in doc.unclosed_comment_fences:
+        issues.append(
+            LintIssue(
+                line_no=cf_idx + 1,
+                code="unclosed-comment-fence",
+                message="複数行コメント内のコードフェンスが閉じられていません。",
+            )
+        )
+
+    seen_ids: dict[str, int] = {}
+    deps: list[tuple[int, str]] = []
+
+    for info in doc.lines:
+        ln = info.line_idx + 1
+        if info.kind in (LineKind.TASK, LineKind.COMMENT):
+            if info.indent % INDENT_SIZE != 0:
+                issues.append(
+                    LintIssue(
+                        line_no=ln,
+                        code="invalid-indent",
+                        message=f"インデント幅 {info.indent} が 4 の倍数ではありません。",
+                    )
+                )
+            tags = doc.line_tags(info.line_idx)
+            for name, val in tags:
+                nl = name.lower()
+                if nl == "id" and val:
+                    if val in seen_ids:
+                        issues.append(
+                            LintIssue(
+                                line_no=ln,
+                                code="duplicate-id",
+                                message=f"#id:{val} が {seen_ids[val]} 行目と重複しています。",
+                            )
+                        )
+                    else:
+                        seen_ids[val] = ln
+                elif nl == "dep" and val:
+                    deps.append((ln, val))
+
+            if info.kind == LineKind.TASK:
+                done_val = extract_done_tag_value(tags)
+                if info.state in FINISHED_STATES:
+                    if done_val is None or doc.line_done_date(info.line_idx) is None:
+                        issues.append(
+                            LintIssue(
+                                line_no=ln,
+                                code="done-missing-timestamp",
+                                message="終了タスクに有効な #done タイムスタンプがありません。",
+                            )
+                        )
+                elif done_val is not None:
+                    issues.append(
+                        LintIssue(
+                            line_no=ln,
+                            code="open-with-done-tag",
+                            message="未完了タスクに #done タグが付いています。",
+                        )
+                    )
+        elif info.kind == LineKind.OTHER:
+            if info.line_idx < doc.front_matter_lines:
+                continue
+            if _SUSPECT_TAB_TASK_RE.match(info.raw):
+                issues.append(
+                    LintIssue(
+                        line_no=ln,
+                        code="invalid-task-syntax",
+                        message="タブインデントはタスク行・/// 行として認識されません。",
+                    )
+                )
+            elif _SUSPECT_UPPER_TASK_RE.match(info.raw):
+                issues.append(
+                    LintIssue(
+                        line_no=ln,
+                        code="invalid-task-syntax",
+                        message="タスク状態文字は小文字のみ有効です。",
+                    )
+                )
+            elif _SUSPECT_NOSPACE_TASK_RE.match(info.raw):
+                issues.append(
+                    LintIssue(
+                        line_no=ln,
+                        code="invalid-task-syntax",
+                        message="状態マーク直後に半角スペースがありません。",
+                    )
+                )
+
+    for dep_ln, dep_id in deps:
+        if dep_id not in seen_ids:
+            issues.append(
+                LintIssue(
+                    line_no=dep_ln,
+                    code="dangling-dep",
+                    message=f"#dep:{dep_id} の参照先 #id が文書内に存在しません。",
+                )
+            )
+
+    issues.sort(key=lambda item: (item.line_no, item.code))
+    return issues
+
+
+def _warn_if_ambiguous_space_pattern(pattern: str) -> None:
+    """SPACE_ARG_PATTERN で未クォート引数に論理演算子と既知パターンが続く場合に警告する。"""
+    trimmed = pattern.strip()
+    if is_expression_syntax(trimmed) or ":" not in trimmed:
+        return
+    head, arg = trimmed.split(":", 1)
+    if head in SPACE_ARG_PATTERNS and not arg.startswith('"'):
+        if _AMBIGUOUS_SPACE_PAT_RE.search(arg):
+            sys.stderr.write(
+                f"warning: '{trimmed}' は単一の {head}: パターンとして解釈されました。"
+                f'論理式にする場合は {head}:"..." のように引数を引用符で囲んでください。\n'
+            )
 
 
 class _StrictArgumentParser(argparse.ArgumentParser):
@@ -2977,10 +3579,16 @@ def _parse_week_start_arg(raw: str) -> int:
 
 
 def _build_parser() -> _StrictArgumentParser:
-    """トップレベルおよび move-done / filter サブコマンドの引数パーサを構築する。"""
+    """トップレベルおよび move-done / filter / lint サブコマンドの引数パーサを構築する。"""
     parser = _StrictArgumentParser(
         prog="altodo.py",
-        description="altodo ファイルを操作する CLI ツール（move-done / filter）",
+        description="altodo ファイルを操作する CLI ツール（move-done / filter / lint）",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="subcommand")
 
@@ -2988,6 +3596,7 @@ def _build_parser() -> _StrictArgumentParser:
     p_move = subparsers.add_parser(
         "move-done",
         help="完了 ([x])・廃止 ([~]) タスクを done ファイルへ移動する",
+        allow_abbrev=False,
     )
     p_move.add_argument("file", metavar="FILE", help="移動元の .altodo ファイルパス")
     p_move.add_argument(
@@ -3014,6 +3623,12 @@ def _build_parser() -> _StrictArgumentParser:
         dest="after_days",
         default=None,
         help="#done 日付が基準日から N 日以上前のタスクのみ移動する",
+    )
+    p_move.add_argument(
+        "--include-cancelled-without-done",
+        dest="include_cancelled_without_done",
+        action="store_true",
+        help="--after-days 指定時も #done のない廃止タスク ([~]) を移動対象に含める",
     )
     date_fmt_help = DEFAULT_DATE_FORMAT.replace("%", "%%")
     p_move.add_argument(
@@ -3045,20 +3660,20 @@ def _build_parser() -> _StrictArgumentParser:
         "--verbose",
         dest="verbose",
         action="store_true",
-        help="移動結果の要約（--dry-run 併用時は対象内容）を標準出力へ表示する",
+        help="移動結果の要約・スキップ理由（--dry-run 併用時は対象内容）を標準出力へ表示する",
     )
 
     # filter サブコマンド
     p_filter = subparsers.add_parser(
         "filter",
         help="DSL または簡易オプションで絞り込んだ行を標準出力へ出力する",
+        allow_abbrev=False,
     )
     p_filter.add_argument(
-        "file",
+        "files",
         metavar="FILE",
-        nargs="?",
-        default="-",
-        help="入力 .altodo ファイルパス（省略時または '-' は標準入力）",
+        nargs="*",
+        help="入力 .altodo ファイルパス（複数可。省略時または '-' は標準入力）",
     )
     p_filter.add_argument(
         "-p",
@@ -3191,6 +3806,18 @@ def _build_parser() -> _StrictArgumentParser:
         help="各出力行の先頭に 1 始まりの行番号を N: 形式で付与する",
     )
     p_filter.add_argument(
+        "--print-tag",
+        dest="print_tag",
+        default=None,
+        help="マッチ行から指定タグ（例: id）の値を 1 行 1 値で抽出出力する",
+    )
+    p_filter.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="出力を抑制し、マッチあり=終了コード 0、0 件=終了コード 1 を返す",
+    )
+    p_filter.add_argument(
         "--count",
         action="store_true",
         help="マッチ件数のみを標準出力へ 1 行で出力する",
@@ -3226,7 +3853,38 @@ def _build_parser() -> _StrictArgumentParser:
         help="相対日付条件の基準日 (YYYY-MM-DD)",
     )
 
+    # lint サブコマンド
+    p_lint = subparsers.add_parser(
+        "lint",
+        help=".altodo ファイルの構文・整合性の問題を検出する",
+        allow_abbrev=False,
+    )
+    p_lint.add_argument(
+        "files",
+        metavar="FILE",
+        nargs="*",
+        help="検査する .altodo ファイルパス（複数可。省略時または '-' は標準入力）",
+    )
+    p_lint.add_argument(
+        "--date-format",
+        dest="date_format",
+        default=DEFAULT_DATE_FORMAT,
+        help=f"#done の日付フォールバック書式（既定: {date_fmt_help}）",
+    )
+
     return parser
+
+
+def _format_skip_summary(stats: SkipStats) -> str:
+    """move-done -v 用のスキップ理由要約文字列を生成する。"""
+    parts: list[str] = []
+    if stats.open_children:
+        parts.append(f"{stats.open_children} with unfinished child")
+    if stats.missing_done:
+        parts.append(f"{stats.missing_done} missing #done")
+    if stats.too_recent:
+        parts.append(f"{stats.too_recent} too recent")
+    return f"Skipped {stats.total} finished task(s): {', '.join(parts)}"
 
 
 def _run_move_done(args: argparse.Namespace) -> int:
@@ -3246,6 +3904,7 @@ def _run_move_done(args: argparse.Namespace) -> int:
         date_format=args.date_format,
         today=today,
         allow_done_file=args.allow_done_file,
+        include_cancelled_without_done=args.include_cancelled_without_done,
     )
     moved_count = execute_move_done(plan, dry_run=args.dry_run)
 
@@ -3262,8 +3921,17 @@ def _run_move_done(args: argparse.Namespace) -> int:
                     sys.stdout.write(f"--- {path_str} ---\n")
                 for line in entry.lines:
                     sys.stdout.write(f"{line}\n")
+        if args.verbose and plan.skip_stats.total > 0:
+            sys.stdout.write(_format_skip_summary(plan.skip_stats) + "\n")
     elif args.verbose:
-        sys.stdout.write(f"Moved {moved_count} task(s) to {plan.done_path}\n")
+        if moved_count == 0:
+            sys.stdout.write("Moved 0 task(s) (no files modified)\n")
+        else:
+            sys.stdout.write(
+                f"Moved {moved_count} task(s) to {plan.done_path}\n"
+            )
+        if plan.skip_stats.total > 0:
+            sys.stdout.write(_format_skip_summary(plan.skip_stats) + "\n")
 
     return int(ExitCode.OK)
 
@@ -3275,6 +3943,7 @@ def _build_filter_predicates(
     predicates: list[LinePredicate] = []
 
     for pat in args.patterns:
+        _warn_if_ambiguous_space_pattern(pat)
         predicates.append(compile_dsl(pat, config))
 
     for state_spec in args.states:
@@ -3309,7 +3978,29 @@ def _build_filter_predicates(
     for level in args.levels:
         predicates.append(compile_single_pattern("level", level, config))
 
+    if not predicates and args.print_tag:
+        predicates.append(
+            compile_single_pattern("tag", args.print_tag.lstrip("#"), config)
+        )
+
     return predicates
+
+
+def _load_input_document(path: str, date_format: str) -> ParsedDocument:
+    """ファイルパスまたは '-'（標準入力）から ParsedDocument を構築する。"""
+    if path == "-":
+        raw_bytes = sys.stdin.buffer.read()
+        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        lines, newline, has_trailing = decode_altodo_bytes(raw_bytes, "<stdin>")
+    else:
+        lines, newline, has_trailing, has_bom = _read_altodo_file_with_bom(path)
+    return parse_document(
+        lines,
+        newline=newline,
+        has_trailing_newline=has_trailing,
+        date_format=date_format,
+        has_bom=has_bom,
+    )
 
 
 def _run_filter(args: argparse.Namespace) -> int:
@@ -3324,6 +4015,16 @@ def _run_filter(args: argparse.Namespace) -> int:
         case_sensitive=args.case_sensitive,
     )
 
+    if args.print_tag is not None:
+        clean_ptag = args.print_tag.lstrip("#")
+        if not clean_ptag or not _TAG_KEY_RE.match(clean_ptag):
+            raise CliUsageError(
+                f"--print-tag に不正なタグ名が指定されました: '{args.print_tag}'"
+            )
+        print_tag_lower: str | None = clean_ptag.lower()
+    else:
+        print_tag_lower = None
+
     predicates = _build_filter_predicates(args, config)
     combined = combine_predicates(
         predicates,
@@ -3331,39 +4032,79 @@ def _run_filter(args: argparse.Namespace) -> int:
         invert=args.invert,
     )
 
-    if args.file == "-":
-        raw_bytes = sys.stdin.buffer.read()
-        lines, newline, has_trailing = decode_altodo_bytes(raw_bytes, "<stdin>")
-    else:
-        lines, newline, has_trailing = read_altodo_file(args.file)
+    input_paths = args.files if args.files else ["-"]
+    multi_file = len(input_paths) > 1
+    total_count = 0
+    any_matched = False
 
-    doc = parse_document(
-        lines,
-        newline=newline,
-        has_trailing_newline=has_trailing,
-        date_format=args.date_format,
-    )
-    matched = match_document_lines(doc, combined)
+    for path in input_paths:
+        doc = _load_input_document(path, args.date_format)
+        matched = match_document_lines(doc, combined)
+        if matched:
+            any_matched = True
 
-    if args.count:
-        total = count_matches(
-            doc, matched, include_others=args.count_include_others
+        if args.quiet:
+            if any_matched:
+                return int(ExitCode.OK)
+            continue
+
+        if args.count:
+            total_count += count_matches(
+                doc, matched, include_others=args.count_include_others
+            )
+            continue
+
+        if print_tag_lower is not None:
+            for idx in matched:
+                for tname, tval in doc.line_tags(idx):
+                    if tname.lower() == print_tag_lower and tval is not None:
+                        sys.stdout.write(f"{tval}\n")
+            continue
+
+        display_indices = compute_display_lines(
+            doc,
+            matched,
+            context=DisplayContext(args.context),
+            multiline_mode=MultilineMode(args.multiline_comment),
         )
-        sys.stdout.write(f"{total}\n")
-        return int(ExitCode.OK)
+        if not display_indices:
+            continue
+        if multi_file:
+            prefix = f"{path}:"
+            for idx in display_indices:
+                if args.line_number:
+                    sys.stdout.write(f"{prefix}{idx + 1}:{doc.lines[idx].raw}\n")
+                else:
+                    sys.stdout.write(f"{prefix}{doc.lines[idx].raw}\n")
+        else:
+            output = format_output_lines(
+                doc, display_indices, line_numbers=args.line_number
+            )
+            if output:
+                sys.stdout.write(output)
 
-    display_indices = compute_display_lines(
-        doc,
-        matched,
-        context=DisplayContext(args.context),
-        multiline_mode=MultilineMode(args.multiline_comment),
-    )
-    output = format_output_lines(
-        doc, display_indices, line_numbers=args.line_number
-    )
-    if output:
-        sys.stdout.write(output)
+    if args.quiet:
+        return int(ExitCode.OK if any_matched else ExitCode.RUNTIME_ERROR)
+    if args.count:
+        sys.stdout.write(f"{total_count}\n")
     return int(ExitCode.OK)
+
+
+def _run_lint(args: argparse.Namespace) -> int:
+    """lint サブコマンドを実行する（問題 0 件=終了コード 0、1 件以上=終了コード 1）。"""
+    validate_date_format(args.date_format)
+    input_paths = args.files if args.files else ["-"]
+    total_issues = 0
+    for path in input_paths:
+        label = "<stdin>" if path == "-" else path
+        doc = _load_input_document(path, args.date_format)
+        issues = lint_document(doc)
+        for issue in issues:
+            sys.stdout.write(
+                f"{label}:{issue.line_no}: {issue.code}: {issue.message}\n"
+            )
+        total_issues += len(issues)
+    return int(ExitCode.OK if total_issues == 0 else ExitCode.RUNTIME_ERROR)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3373,12 +4114,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(list(argv) if argv is not None else None)
         if args.subcommand is None:
             raise CliUsageError(
-                "サブコマンドを指定してください（move-done または filter）。"
+                "サブコマンドを指定してください（move-done、filter、または lint）。"
             )
         if args.subcommand == "move-done":
             return _run_move_done(args)
         if args.subcommand == "filter":
             return _run_filter(args)
+        if args.subcommand == "lint":
+            return _run_lint(args)
         raise CliUsageError(f"未知のサブコマンドです: '{args.subcommand}'")
     except AltodoError as exc:
         sys.stderr.write(f"error: {exc.message}\n")

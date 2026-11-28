@@ -6,8 +6,10 @@ Companion to `altodo_spec_compact.md` (format rules). Full specification: `doc/s
 
 ## Subcommands & Quick Examples
 
-- `filter`: read-only; prints matching lines to stdout (LF)
+- `filter`: read-only; prints matching lines or tag values to stdout (LF); supports multiple files or stdin
 - `move-done`: destructive; moves finished tasks (`[x]`, `[~]`) to a done file. Always preview with `--dry-run -v` before mutating important files
+- `lint`: read-only; detects unclosed fences, missing `#done`, open tasks with `#done`, duplicate `#id`, dangling `#dep`, bad indent/task syntax (exit `0` clean, `1` issues)
+- Global: `--version` prints version; argparse option abbreviation is disabled (`allow_abbrev=False`)
 
 ```bash
 # Open & in-progress tasks only, no headings, with 1-based line numbers
@@ -16,22 +18,25 @@ python3 altodo.py filter todo.altodo -s "[ ],[@]" -c none -n
 # Parenthesized expression: open/progress, priority >= 2, due this week
 python3 altodo.py filter todo.altodo -p "(open or progress) and priority:>=2 and due-date:this-week"
 
-# Read from stdin and print task count only
-cat todo.altodo | python3 altodo.py filter - --tag work --count
+# Extract all #id values across todo + done files
+python3 altodo.py filter todo.altodo todo_done.altodo --print-tag id
 
 # Preview then move finished tasks completed 7+ days ago
 python3 altodo.py move-done todo.altodo --dry-run -v
 python3 altodo.py move-done todo.altodo -o todo_done.altodo --after-days 7 -v
+
+# Lint file(s) before/after edits
+python3 altodo.py lint todo.altodo
 ```
 
 
 ## `filter` Subcommand
 
 ```text
-python3 altodo.py filter [FILE] [OPTIONS]
+python3 altodo.py filter [FILE...] [OPTIONS]
 ```
 
-Omitting `FILE` or passing `-` reads stdin. Passing zero filter conditions fails with exit code `2` (use `-p any-line` for all lines).
+Omitting `FILE` or passing `-` reads stdin. Multiple files prefix line output with `PATH:`. Zero filter conditions fails with exit `2` (use `-p any-line` for all lines; `--print-tag TAG` auto-filters by `tag:TAG`).
 
 
 ### Condition Options (repeatable; combined with `--combine`, default `and`)
@@ -47,9 +52,11 @@ Omitting `FILE` or passing `-` reads stdin. Passing zero filter conditions fails
 
 ### Output & Date Options
 
-- `-c, --context {heading-only,all,none}` (default `heading-only`): include parent headings / headings+multiline comments / matches only
+- `-c, --context {heading-only,parents,all,none}` (default `heading-only`): parent headings / headings+ancestor tasks / headings+multiline comments / matches only
 - `--multiline-comment {auto,show,hide}` (default `auto`): `auto` shows multiline comments only with `--context all`
 - `-n, --line-number`: prefix every output line with 1-based source line number `N:`
+- `--print-tag TAG`: print values of `TAG` (one per line) from matched lines
+- `-q, --quiet`: suppress output; exit `0` if any match, `1` if 0 matches
 - `--count` / `--count-include-others`: print count only (default counts task lines only)
 - `--case-sensitive`: case-sensitive matching for text/regexp/heading patterns (default insensitive)
 - `--date-format FMT` (default `%Y-%m-%d`) / `--week-start 0..6` (default `0`=Sun) / `--today YYYY-MM-DD`
@@ -72,7 +79,8 @@ With arg (19):
   due-date:COND | start-date:COND | done-date:COND
 
 Date COND (DATE uses --date-format):
-  Common  : today | tomorrow | this-week | this-month | within:N | past:N
+  Common  : today | tomorrow | this-week | this-month
+            within:N (0..+N days) | recent:N (-N..0 days) | past:N (>= N days ago)
             DATE | before:DATE | after:DATE | between:START:END
   Specific: due-date -> overdue | start-date -> passed, not-yet | done-date -> passed
 
@@ -94,17 +102,19 @@ python3 altodo.py move-done FILE [OPTIONS]
 - `--done-suffix STR`: suffix when `-o` omitted (default `_done`; empty, `/`, `\`, `..`, NUL rejected)
 - `--unit {subtree,line}` (default `subtree`): `subtree` = root finished task whose entire subtree is finished; `line` = single finished task + its multiline comment
 - `--after-days N`: require valid `#done` on every moved task, resolved local date >= N days before today
+- `--include-cancelled-without-done`: allow moving `[~]` without `#done` even when `--after-days` is set
 - `--date-format FMT` (default `%Y-%m-%d`) / `--today YYYY-MM-DD`: `#done` fallback format / reference date
 - `--allow-done-file`: allow running on a file whose stem already ends with `--done-suffix`
-- `--dry-run` / `-v, --verbose`: no writes + preview / print `Moved N task(s) to PATH` on success
+- `--dry-run` / `-v, --verbose`: always prints preview (`[dry-run] Would move ...`) without writing / prints `Moved N task(s) to PATH` (`N` = root entries in `subtree` or lines in `line`; `Moved 0 task(s) (no files modified)` on 0) plus skip reasons if any
 
 
 ### `move-done` Semantics
 
-- Silent on normal success (pass `-v` for summary). No files created or modified when 0 tasks qualify
-- Preserves full parent heading path (ATX & Setext normalized to ATX; `#` inside code fences ignored) via longest-prefix match (first match on duplicates)
-- `#done` resolution: offset ISO 8601 (`Z`/`±HH:MM`/`±HHMM`) and 9+ digit Unix timestamps convert to local calendar date; naive ISO 8601 uses written date
-- Atomic write order: `done file -> source file` (preserves symlink target, mode, and LF/CRLF; on source failure, done file stays intact to prevent task loss)
+- Silent on normal success without `--dry-run` or `-v`. No files created or modified when 0 tasks qualify
+- Preserves full parent heading path (ATX & Setext normalized to ATX; `#` inside code fences and YAML front matter ignored; follows blank-line-after-heading style of existing done file). Headless tasks go to top (before first heading)
+- Unclosed comment code fences are treated as plain comment text (never swallow following headings or open tasks)
+- `#done` resolution: offset ISO 8601 (`Z`/`±HH:MM`/`±HHMM`/`±HH`, arbitrary fractional seconds) and 9+ digit Unix timestamps convert to local calendar date; naive ISO 8601 uses written date
+- Atomic write order: `done file -> source file` with pre-write concurrent-edit check (mtime/size/inode). Preserves symlink target, mode (new done uses `0o666 & ~umask`), LF/CRLF (new done inherits source), trailing newline, and UTF-8 BOM
 
 
 ## Exit Codes & Agent Pitfalls
@@ -114,4 +124,5 @@ python3 altodo.py move-done FILE [OPTIONS]
 - `2`: usage/syntax error (no filter condition, `move-done -`, bad DSL/regex/date, `not:a,b`, `between` with `START > END`)
 - Filter ignores inline elements (`#tag`, `@person`, dates) inside inline code spans, fenced code blocks, and Markdown headings
 - Task lines strictly require space indentation, lowercase 5 states, and a trailing space or EOL (tabs, `[X]`, `[x](url)` are not tasks)
+- Quote arguments containing spaces/operators inside expressions (e.g. `text:"a, b" and open`); unquoted `text:foo or tag:x` emits a warning to stderr
 - Pin `--today YYYY-MM-DD` in automated runs or tests for deterministic relative-date results

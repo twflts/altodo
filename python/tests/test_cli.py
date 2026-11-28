@@ -111,8 +111,93 @@ class TestCliEndToEnd(unittest.TestCase):
             self.assertEqual(res_v.returncode, 0)
             self.assertEqual(
                 res_v.stdout.decode("utf-8"),
-                f"Moved 0 task(s) to {done}\n",
+                "Moved 0 task(s) (no files modified)\n",
             )
+
+    def test_lint_print_tag_multi_file_quiet_version_and_warnings(self) -> None:
+        # --version および allow_abbrev=False（#22）
+        res_ver = run_cli(["--version"])
+        self.assertEqual(res_ver.returncode, 0)
+        self.assertIn("0.1.0", res_ver.stdout.decode())
+        res_abbr = run_cli(["move-done", "a.altodo", "--done", "b.altodo"])
+        self.assertEqual(res_abbr.returncode, 2)
+
+        # lint サブコマンド（全 8 種の問題検出と正常ファイルの exit 0）
+        bad_doc = (
+            "[x] missing done #id:dup-1\n"
+            "[ ] open with done #done:2026-01-01 #id:dup-1 #dep:no-such\n"
+            "  [ ] bad indent\n"
+            "\t[ ] tab task\n"
+            "[X] upper task\n"
+            "[ ]nospace\n"
+            "[x] comment fence #done:2026-01-01\n"
+            "    ```\n"
+            "    unclosed\n"
+            "\n"
+            "```\n"
+            "unclosed top fence\n"
+        ).encode("utf-8")
+        res_lint = run_cli(["lint", "-"], stdin_bytes=bad_doc)
+        self.assertEqual(res_lint.returncode, 1)
+        out_lint = res_lint.stdout.decode("utf-8")
+        for code in (
+            "done-missing-timestamp",
+            "open-with-done-tag",
+            "duplicate-id",
+            "dangling-dep",
+            "invalid-indent",
+            "invalid-task-syntax",
+            "unclosed-comment-fence",
+            "unclosed-code-fence",
+        ):
+            self.assertIn(code, out_lint, f"missing lint code: {code}")
+
+        res_lint_ok = run_cli(
+            ["lint", "-"], stdin_bytes=b"[ ] ok #id:T1\n[x] done #done:2026-01-01 #dep:T1\n"
+        )
+        self.assertEqual(res_lint_ok.returncode, 0, res_lint_ok.stdout.decode())
+        self.assertEqual(res_lint_ok.stdout, b"")
+
+        # 複数ファイル + --print-tag id + -q + #10 曖昧パターン警告 + move-done -v スキップ理由
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "a.altodo"
+            f2 = Path(td) / "b.altodo"
+            f1.write_text(
+                "[ ] task1 #id:T20261128-1\n"
+                "[x] no_done\n"
+                "[x] recent #done:2026-10-09\n"
+                "[x] parent_open\n"
+                "    [ ] child_open\n",
+                encoding="utf-8",
+            )
+            f2.write_text("[x] task2 #id:T20261128-2 #done:2026-10-01\n", encoding="utf-8")
+
+            res_pt = run_cli(["filter", str(f1), str(f2), "--print-tag", "id"])
+            self.assertEqual(res_pt.returncode, 0, res_pt.stderr.decode())
+            self.assertEqual(
+                res_pt.stdout.decode("utf-8").splitlines(),
+                ["T20261128-1", "T20261128-2"],
+            )
+
+            # -q: マッチあり exit 0 / 0 件 exit 1
+            self.assertEqual(run_cli(["filter", str(f1), "-q", "-p", "open"]).returncode, 0)
+            self.assertEqual(run_cli(["filter", str(f1), "-q", "-p", "waiting"]).returncode, 1)
+
+            # #10: 未クォートの text:foo or tag:x は警告を stderr に出す
+            res_warn = run_cli(["filter", str(f1), "-p", "text:foo or tag:x"])
+            self.assertEqual(res_warn.returncode, 0)
+            self.assertIn("warning:", res_warn.stderr.decode("utf-8"))
+
+            # move-done --dry-run -v でスキップ理由を表示
+            res_skip = run_cli(
+                ["move-done", str(f1), "--after-days", "7", "--today", "2026-10-10", "--dry-run", "-v"]
+            )
+            self.assertEqual(res_skip.returncode, 0)
+            skip_out = res_skip.stdout.decode("utf-8")
+            self.assertIn("Skipped 3 finished task(s):", skip_out)
+            self.assertIn("1 with unfinished child", skip_out)
+            self.assertIn("1 missing #done", skip_out)
+            self.assertIn("1 too recent", skip_out)
 
     def test_exit_codes_1_and_2_and_no_traceback(self) -> None:
         # 終了コード 2: サブコマンドなし・条件なし・構文誤り・move-done -

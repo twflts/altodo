@@ -296,15 +296,15 @@ In the done file, the root of the moved subtree is written with indent 0, and th
 If `altodo-move-after-days` is a number N, the batch move (`M-x altodo-move-all-done-tasks`) and the automatic move take only tasks whose `#done` date is N or more days ago. The manual move (`C-c C-t d`, `C-c C-t D`) is not affected.
 
 - The `#done` value is read as an ISO 8601 date or timestamp, a Unix time in seconds, or a date in `altodo-date-format`
-- A task without a `#done` tag, or with a value that is not a date, is not moved
-- Time zone: offset ISO 8601 timestamps (`Z` or `±HH:MM`) and Unix times are converted to calendar dates in the local time zone before comparing with today. Date-only values and timestamps without an offset are compared as local calendar dates
+- A task without a `#done` tag, or with a value that is not a date, is not moved (set `altodo-move-include-cancelled-without-done` to non-nil to include cancelled `[~]` tasks without `#done`)
+- Time zone: offset ISO 8601 timestamps (`Z`, `±HH:MM`, `±HHMM`, `±HH`) and Unix times are converted to calendar dates in the local time zone before comparing with today. Date-only values and timestamps without an offset are compared as local calendar dates
 - With the unit `subtree`, every task of the subtree must meet the condition. With `line`, only that task is checked
 
 
 #### Done File
 
 - Done tasks move to `{original-filename}_done.altodo`
-- Grouped by heading hierarchy outside fenced code blocks (supporting ATX and Setext headings normalized to ATX, preventing collisions between same-named subheadings under different parent headings)
+- Grouped by heading hierarchy outside fenced code blocks and leading YAML front matter (supporting 0-3 space indented ATX and Setext headings normalized to ATX, preventing collisions between same-named subheadings under different parent headings). Headless tasks are placed before the first heading (right after YAML front matter)
 - Batch move (`altodo-move-all-done-tasks`) writes all collected entries to the done file in a single atomic write
 - Multi-line comments move with task
 - Blank lines preserved
@@ -455,15 +455,16 @@ ID tag format for `C-c C-i` insertion.
 
 #### Task Move Settings
 
-| Variable                             | Description                                  | Default   |
-|--------------------------------------|----------------------------------------------|-----------|
-| `altodo-done-file-prefix`            | Done file prefix                             | `"_done"` |
-| `altodo-move-unit`                   | Unit of the move (`subtree` or `line`)       | `subtree` |
-| `altodo-auto-move-interval`          | Auto-move execution interval (seconds)       | `3600`    |
-| `altodo-move-after-days`             | Days from #done to the move (`nil`: at once) | `nil`     |
-| `altodo-auto-save-after-move`        | Auto-save after move                         | `nil`     |
-| `altodo-auto-move-skip-done-files`   | Skip done files                              | `t`       |
-| `altodo-show-auto-move-in-mode-line` | Show auto-move state in mode line            | `t`       |
+| Variable                                     | Description                                  | Default   |
+|----------------------------------------------|----------------------------------------------|-----------|
+| `altodo-done-file-prefix`                    | Done file prefix                             | `"_done"` |
+| `altodo-move-unit`                           | Unit of the move (`subtree` or `line`)       | `subtree` |
+| `altodo-auto-move-interval`                  | Auto-move execution interval (seconds)       | `3600`    |
+| `altodo-move-after-days`                     | Days from #done to the move (`nil`: at once) | `nil`     |
+| `altodo-move-include-cancelled-without-done` | Move `[~]` without `#done` under after-days  | `nil`     |
+| `altodo-auto-save-after-move`                | Auto-save after move                         | `nil`     |
+| `altodo-auto-move-skip-done-files`           | Skip done files                              | `t`       |
+| `altodo-show-auto-move-in-mode-line`         | Show auto-move state in mode line            | `t`       |
 
 
 #### Investigation Commands

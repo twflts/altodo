@@ -299,15 +299,15 @@ done ファイルには、移動したサブツリーの根をインデント 0 
 `altodo-move-after-days` に日数 N を指定すると、一括移動（`M-x altodo-move-all-done-tasks`）と自動移動は、`#done` タグの日付が N 日以上前のタスクだけを移動する。手動の移動（`C-c C-t d`、`C-c C-t D`）には適用しない。
 
 - `#done` の値は、ISO 8601 の日付・日時、Unix 時間（秒）、`altodo-date-format` の日付を読む
-- `#done` タグがない、または日付として読めないタスクは、移動しない
-- タイムゾーン: オフセット付き ISO 8601（`Z` や `±HH:MM`）および Unix 時間は、ローカルタイムゾーンへ変換した暦日で今日と比較する。日付のみ・オフセットなし日時は、記載された暦日をローカル日付として比較する
+- `#done` タグがない、または日付として読めないタスクは、移動しない（`altodo-move-include-cancelled-without-done` を非 `nil` にすると `#done` なしの廃止タスク `[~]` を移動対象に含められる）
+- タイムゾーン: オフセット付き ISO 8601（`Z`・`±HH:MM`・`±HHMM`・`±HH`）および Unix 時間は、ローカルタイムゾーンへ変換した暦日で今日と比較する。日付のみ・オフセットなし日時は、記載された暦日をローカル日付として比較する
 - 移動の単位が `subtree` のときは、サブツリーの全てのタスクが条件を満たす必要がある。`line` のときは、そのタスクだけを調べる
 
 
 #### done ファイル
 
 - done タスクは `{元のファイル名}_done.altodo` に移動
-- コードブロック外の見出し階層（ATX・Setext 両対応、Setext は ATX へ正規化）を保持してグループ化（異なる親見出し下の同名見出しの衝突を防ぐ）
+- コードブロック・先頭 YAML front matter 外の見出し階層（0〜3 スペース字下げ ATX・Setext 両対応、Setext は ATX へ正規化）を保持してグループ化（異なる親見出し下の同名見出しの衝突を防ぐ）。見出しなしタスクは最初の見出しの直前（front matter 直後）へ配置
 - 一括移動（`altodo-move-all-done-tasks`）は対象タスクをまとめて 1 回で原子的に書き込む
 - マルチラインコメントも一緒に移動
 - 空行は保持
@@ -458,15 +458,16 @@ M-x altodo-stop-auto-move-timer
 
 #### タスク移動設定
 
-| 変数名                               | 説明                                             | デフォルト値 |
-|--------------------------------------|--------------------------------------------------|--------------|
-| `altodo-done-file-prefix`            | done ファイルのプレフィックス                    | `"_done"`    |
-| `altodo-move-unit`                   | 移動の単位（`subtree` または `line`）            | `subtree`    |
-| `altodo-auto-move-interval`          | 自動移動の実行間隔（秒）                         | `3600`       |
-| `altodo-move-after-days`             | `#done` から移動までの日数（`nil` はすぐに移動） | `nil`        |
-| `altodo-auto-save-after-move`        | 移動後に元ファイルを自動保存                     | `nil`        |
-| `altodo-auto-move-skip-done-files`   | done ファイルをスキップ                          | `t`          |
-| `altodo-show-auto-move-in-mode-line` | モードラインに自動移動状態を表示                 | `t`          |
+| 変数名                                       | 説明                                             | デフォルト値 |
+|----------------------------------------------|--------------------------------------------------|--------------|
+| `altodo-done-file-prefix`                    | done ファイルのプレフィックス                    | `"_done"`    |
+| `altodo-move-unit`                           | 移動の単位（`subtree` または `line`）            | `subtree`    |
+| `altodo-auto-move-interval`                  | 自動移動の実行間隔（秒）                         | `3600`       |
+| `altodo-move-after-days`                     | `#done` から移動までの日数（`nil` はすぐに移動） | `nil`        |
+| `altodo-move-include-cancelled-without-done` | `after-days` 時に `#done` なし `[~]` も移動      | `nil`        |
+| `altodo-auto-save-after-move`                | 移動後に元ファイルを自動保存                     | `nil`        |
+| `altodo-auto-move-skip-done-files`           | done ファイルをスキップ                          | `t`          |
+| `altodo-show-auto-move-in-mode-line`         | モードラインに自動移動状態を表示                 | `t`          |
 
 
 #### 調査用のコマンド

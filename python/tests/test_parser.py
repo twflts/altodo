@@ -22,6 +22,7 @@ from altodo import (
     extract_persons,
     extract_tags,
     is_strict_int,
+    lint_document,
     mask_inline_code,
     parse_date_with_format,
     parse_document,
@@ -60,6 +61,17 @@ class TestEncodingAndNewlines(unittest.TestCase):
         self.assertEqual(nl3, "\n")
         self.assertFalse(trailing3)
 
+        # #3: UTF-8 BOM を自動除去して先頭見出し・タスクを解析できること
+        bom_lines, bom_nl, bom_tr = decode_altodo_bytes(
+            b"\xef\xbb\xbf# Head\n[x] a #done:2026-01-01\n", "bom.altodo"
+        )
+        self.assertEqual(bom_lines, ["# Head", "[x] a #done:2026-01-01"])
+        self.assertEqual(bom_nl, "\n")
+        self.assertTrue(bom_tr)
+        doc_bom = parse_document(bom_lines)
+        self.assertEqual(len(doc_bom.headings), 1)
+        self.assertEqual(doc_bom.headings[0].text, "Head")
+
     def test_invalid_utf8_rejected(self) -> None:
         with self.assertRaises(FileOperationError):
             decode_altodo_bytes(b"\xff\xfe[ ] bad", "bad.altodo")
@@ -86,7 +98,16 @@ class TestDateFormatAndInlineHelpers(unittest.TestCase):
         validate_date_format("%Y/%m/%d")
         validate_date_format("%d.%m.%Y")
         validate_date_format("%%%Y-%m-%d")
-        for bad in ("", "%Y-%m", "%Y-%Y-%m-%d", "%Y-%m-%d-%d", 123):
+        for bad in (
+            "",
+            "%Y-%m",
+            "%Y-%Y-%m-%d",
+            "%Y-%m-%d-%d",
+            "%Y-%m-%d %H",
+            "%Y-%b-%d",
+            "%Y-%m-%d%",
+            123,
+        ):
             with self.assertRaises(CliUsageError):
                 validate_date_format(bad)  # type: ignore[arg-type]
 
@@ -124,6 +145,21 @@ class TestDateFormatAndInlineHelpers(unittest.TestCase):
         # 末尾の単独バッククォートおよび末尾でちょうど閉じるインラインコード
         self.assertEqual(mask_inline_code("[ ] a`"), "[ ] a`")
         self.assertEqual(mask_inline_code("[ ] `#work`"), "[ ]        ")
+        # #20: バックスラッシュエスケープされた開始バッククォートは開始しない（先頭 index 0 および 2 箇所含む）
+        self.assertEqual(mask_inline_code(r"\`#real`"), r"\`#real`")
+        self.assertEqual(mask_inline_code(r"[ ] \`a \`b"), r"[ ] \`a \`b")
+        self.assertEqual(mask_inline_code(r"[ ] \`#real`"), r"[ ] \`#real`")
+        self.assertEqual(mask_inline_code(r"[ ] \\`#code`"), "[ ] \\\\       ")
+        # コードスパン内部の \ はリテラル扱い
+        self.assertEqual(mask_inline_code(r"[ ] `a\` #real"), "[ ]      #real")
+        # エスケープ直後に複数バッククォートがある場合は 2 文字目からコードスパン開始
+        self.assertEqual(mask_inline_code(r"[ ] \``#code`"), r"[ ] \`       ")
+        # #8: 長さの異なる未閉バッククォート列が並ぶ巨大行でも O(L) で高速に完了する
+        huge = " ".join("`" * (k % 50 + 1) + "x" for k in range(4000)) + " #tag"
+        t0 = time.perf_counter()
+        masked_huge = mask_inline_code(huge)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertTrue(masked_huge.endswith(" #tag"))
 
     def test_parse_flags(self) -> None:
         self.assertEqual(parse_flags("task"), (False, 0))
@@ -193,10 +229,18 @@ class TestDateFormatAndInlineHelpers(unittest.TestCase):
             extract_dates("[ ] a->2026-01-01 2026-01-01x -> `-> 2026-03-01` -> 2026-02-30"),
             (None, None),
         )
-        # カスタム日付書式
+        # カスタム日付書式およびタブ区切り（#20）
         self.assertEqual(
             extract_dates("[ ] 2026/05/01 -> 2026/05/10", "%Y/%m/%d"),
             (date(2026, 5, 1), date(2026, 5, 10)),
+        )
+        self.assertEqual(
+            extract_dates("[ ]\t2026-05-01 ->\t#tag"),
+            (date(2026, 5, 1), None),
+        )
+        self.assertEqual(
+            extract_dates("[ ]\t-> 2026-05-10\t#tag"),
+            (None, date(2026, 5, 10)),
         )
 
     def test_resolve_done_date_with_timezone_and_overflow(self) -> None:
@@ -214,6 +258,21 @@ class TestDateFormatAndInlineHelpers(unittest.TestCase):
             )
             self.assertEqual(
                 resolve_done_date("2026-10-03T01:00:00+09:00"), date(2026, 10, 3)
+            )
+            # #18: ±HH のみのオフセット、#19: 任意桁数の小数秒（Python 3.10 互換）
+            self.assertEqual(
+                resolve_done_date("2026-10-02T20:00+00"), date(2026, 10, 3)
+            )
+            self.assertEqual(
+                resolve_done_date("2026-10-03T01:00+09"), date(2026, 10, 3)
+            )
+            self.assertEqual(
+                resolve_done_date("2026-10-02T20:00:00.123456789Z"),
+                date(2026, 10, 3),
+            )
+            self.assertEqual(
+                resolve_done_date("2026-10-02T20:00:00.5Z"),
+                date(2026, 10, 3),
             )
             # オフセットなしは記載暦日そのまま
             self.assertEqual(
@@ -405,6 +464,115 @@ class TestParseDocument(unittest.TestCase):
         self.assertIsNone(doc_sib.lines[3].root_task_idx)
         self.assertIsNone(doc_sib.lines[4].parent_task_idx)
         self.assertIsNone(doc_sib.lines[4].root_task_idx)
+
+    def test_unclosed_comment_fence_yaml_front_matter_and_indented_atx(self) -> None:
+        # #1: 未閉じコメント内フェンスは通常テキスト扱いとし、後続の見出し・未完了タスクを保護
+        lines_f1 = [
+            "# Top",
+            "[x] done task #done:2026-01-01",
+            "    ```python",  # info string あり: 閉じフェンス候補が空になる境界も検証
+            "    code never closed",
+            "",
+            "# Important",
+            "[ ] open task",
+        ]
+        doc_f1 = parse_document(lines_f1)
+        self.assertEqual(doc_f1.unclosed_comment_fences, (2,))
+        self.assertEqual(doc_f1.lines[2].kind, LineKind.MULTILINE_COMMENT)
+        self.assertFalse(doc_f1.lines[2].in_comment_fence)
+        self.assertEqual(doc_f1.lines[5].kind, LineKind.HEADING)
+        self.assertEqual(doc_f1.lines[6].kind, LineKind.TASK)
+
+        # 非閉じ行（info string あり・長さ不足・文字違い）は閉じフェンスにしない
+        lines_f2 = [
+            "[x] done 2",
+            "    ````",
+            "    ````notclose",  # info string ありは閉じフェンスにしない
+            "    ```",  # 長さ不足は閉じフェンスにしない
+            "    ~~~~",  # 文字違いは閉じフェンスにしない
+            "",
+            "[ ] open 2",
+        ]
+        doc_f2 = parse_document(lines_f2)
+        self.assertEqual(doc_f2.unclosed_comment_fences, (1, 2, 3, 4))
+        self.assertEqual(doc_f2.lines[6].kind, LineKind.TASK)
+
+        # #9: YAML front matter が偽の Setext 見出しにならず、0〜3 字下げ ATX 見出しを認識
+        lines_fm = [
+            "---",
+            "title: my doc",
+            "---",
+            "  ## Indented Heading",
+            "[ ] task",
+        ]
+        doc_fm = parse_document(lines_fm)
+        self.assertEqual(doc_fm.front_matter_lines, 3)
+        self.assertEqual(len(doc_fm.headings), 1)
+        self.assertEqual(doc_fm.headings[0].level, 2)
+        self.assertEqual(doc_fm.headings[0].text, "Indented Heading")
+        self.assertEqual(doc_fm.lines[1].kind, LineKind.OTHER)
+        # 2 行最小 front matter（--- / ---）および 1 行のみの ---（閉じなし）
+        self.assertEqual(parse_document(["---", "---"]).front_matter_lines, 2)
+        self.assertEqual(parse_document(["---"]).front_matter_lines, 0)
+        self.assertEqual(parse_document([]).front_matter_lines, 0)
+
+    def test_lint_document_all_checks(self) -> None:
+        lines = [
+            "---",
+            "[X] ignored in front matter",
+            "---",
+            "[X] upper",  # front matter 直後（line_idx == front_matter_lines）境界検証
+            "[x] missing done #id:d1",
+            "[x] bad done #done:not-a-date",
+            "[ ] open with done #done:2026-01-01 #id:d1 #dep:missing",
+            "  [ ] bad indent",
+            "\t[ ] tab task",
+            "[ ]nospace",
+            "[x] with comment fence #done:2026-01-01",
+            "    ```",
+            "    unclosed comment fence",
+            "",
+            "```",
+            "unclosed top fence",
+        ]
+        doc = parse_document(lines)
+        issues = lint_document(doc)
+        codes = {issue.code for issue in issues}
+        self.assertEqual(
+            codes,
+            {
+                "done-missing-timestamp",
+                "open-with-done-tag",
+                "duplicate-id",
+                "dangling-dep",
+                "invalid-indent",
+                "invalid-task-syntax",
+                "unclosed-comment-fence",
+                "unclosed-code-fence",
+            },
+        )
+        # front matter 内の [X] は検出しない、直後行 (4 行目) の [X] および不正 #done 日付行 (6 行目) は検出する
+        self.assertTrue(all(issue.line_no > 3 for issue in issues))
+        done_missing_lines = {
+            issue.line_no
+            for issue in issues
+            if issue.code == "done-missing-timestamp"
+        }
+        self.assertEqual(done_missing_lines, {5, 6})
+        invalid_syntax_lines = {
+            issue.line_no
+            for issue in issues
+            if issue.code == "invalid-task-syntax"
+        }
+        self.assertEqual(invalid_syntax_lines, {4, 9, 10})
+
+        clean_doc = parse_document(
+            [
+                "[ ] ok #id:t1",
+                "    [x] done child #done:2026-01-01 #dep:t1",
+            ]
+        )
+        self.assertEqual(lint_document(clean_doc), [])
 
 
 if __name__ == "__main__":

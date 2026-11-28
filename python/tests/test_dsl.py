@@ -261,10 +261,15 @@ class TestSimpleAndArgPatterns(unittest.TestCase):
         self.assertEqual(match_document_lines(doc, compile_dsl("start-date:passed", cfg_sun)), [0])
         self.assertEqual(match_document_lines(doc, compile_dsl("start-date:not-yet", cfg_sun)), [2])
 
-        # done-date 条件
+        # done-date 条件（#11: recent:N 直近 N 日以内）
         self.assertEqual(match_document_lines(doc, compile_dsl("done-date:passed", cfg_sun)), [6])
         self.assertEqual(match_document_lines(doc, compile_dsl("done-date:today", cfg_sun)), [7])
         self.assertEqual(match_document_lines(doc, compile_dsl("done-date:past:3", cfg_sun)), [6])
+        self.assertEqual(match_document_lines(doc, compile_dsl("done-date:recent:0", cfg_sun)), [7])
+        self.assertEqual(match_document_lines(doc, compile_dsl("done-date:recent:2", cfg_sun)), [7])
+        self.assertEqual(match_document_lines(doc, compile_dsl("done-date:recent:3", cfg_sun)), [6, 7])
+        # 未来日付は recent:N に一致しない
+        self.assertEqual(match_document_lines(doc, compile_dsl("due-date:recent:2", cfg_sun)), [0, 1])
 
         # 異常系（Q7: START > END、存在しない日付、種別外条件）
         for bad in (
@@ -556,6 +561,21 @@ class TestShortcutsAndDisplayContext(unittest.TestCase):
         self.assertEqual(
             compute_display_lines(doc_tight, [0, 3], context=DisplayContext.HEADING_ONLY),
             [0, 2, 3],
+        )
+
+        # #17: --context parents は祖先タスク行も表示コンテキストへ含める
+        doc_par = parse_document(
+            [
+                "# Proj",
+                "[ ] root",
+                "    [ ] child",
+                "        [@] grandchild",
+                "    [ ] sibling",
+            ]
+        )
+        self.assertEqual(
+            compute_display_lines(doc_par, [3], context=DisplayContext.PARENTS),
+            [0, 1, 2, 3],
         )
 
 
