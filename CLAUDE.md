@@ -12,7 +12,8 @@ Emacs の major mode（`altodo.el`）と、altodo フォーマット（Markdown 
 - `doc/`: 仕様書・設計書（`*_en.md` は英訳。調査用のコマンドは `doc/debug.md`）
 - `test/`: ERT。`project.altodo`: TODO（ルート）
 - `.claude/memo/`: メモ（旧い計画のアーカイブは `.claude/memo/etc/project-altodo-archive-20261018.altodo`）。`.claude/backup/`: バックアップ
-- `scripts/`: 開発用スクリプト（`setup-emacs.sh`: Emacs 29.3、markdown-mode、package-lint の導入。Ubuntu 24.04）
+- `scripts/`: 開発用スクリプト（`setup-emacs.sh`: Emacs 29.3、markdown-mode、package-lint の導入。Ubuntu 24.04。`mutate-elisp.py`: `altodo.el` 純粋ロジックの変異テスト実行スクリプト。`mutate-python.py`: `python/altodo.py` 純粋ロジックの変異テスト実行スクリプト）
+- `python/`: Python CLI（`altodo.py` 単一ファイル配布版、`README.md` 人間向け、`altodo_py_README_compact.md` AI 向け英語コンパクト版、`doc/spec.md`、`tests/`。MIT ライセンス、Python 3.10 以上、標準ライブラリのみ）
 - `LICENSE`: GPL v3（`altodo.el`）。仕様の MIT は `doc/LICENSE-MIT`
 - 動作環境: Emacs 29.1 以上、markdown-mode 2.6 以上
 

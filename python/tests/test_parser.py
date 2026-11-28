@@ -1,0 +1,411 @@
+"""altodo_lib.parser の単体テスト。"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import unittest
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from altodo import (
+    CliUsageError,
+    FileOperationError,
+    LineKind,
+    TaskState,
+    decode_altodo_bytes,
+    extract_dates,
+    extract_done_tag_value,
+    extract_persons,
+    extract_tags,
+    is_strict_int,
+    mask_inline_code,
+    parse_date_with_format,
+    parse_document,
+    parse_flags,
+    resolve_done_date,
+    split_altodo_text,
+    validate_date_format,
+)
+
+
+class TestEncodingAndNewlines(unittest.TestCase):
+    """文字コード・改行コード・NUL 検証のテスト。"""
+
+    def test_empty_bytes(self) -> None:
+        lines, nl, trailing = decode_altodo_bytes(b"", "empty.altodo")
+        self.assertEqual(lines, [])
+        self.assertEqual(nl, "\n")
+        self.assertFalse(trailing)
+
+    def test_lf_and_crlf_and_no_trailing_newline(self) -> None:
+        lines, nl, trailing = decode_altodo_bytes(b"[ ] a\n[x] b\n", "a.altodo")
+        self.assertEqual(lines, ["[ ] a", "[x] b"])
+        self.assertEqual(nl, "\n")
+        self.assertTrue(trailing)
+
+        lines2, nl2, trailing2 = decode_altodo_bytes(
+            b"[ ] a\r\n[x] b", "b.altodo"
+        )
+        self.assertEqual(lines2, ["[ ] a", "[x] b"])
+        self.assertEqual(nl2, "\r\n")
+        self.assertFalse(trailing2)
+
+        # 先頭が LF 空行かつ末尾に CR がある場合でも LF と判定する（nl_pos == 0 境界）
+        lines3, nl3, trailing3 = split_altodo_text("\n[ ] a\r", "c.altodo")
+        self.assertEqual(lines3, ["", "[ ] a"])
+        self.assertEqual(nl3, "\n")
+        self.assertFalse(trailing3)
+
+    def test_invalid_utf8_rejected(self) -> None:
+        with self.assertRaises(FileOperationError):
+            decode_altodo_bytes(b"\xff\xfe[ ] bad", "bad.altodo")
+
+    def test_nul_byte_rejected(self) -> None:
+        with self.assertRaises(FileOperationError):
+            decode_altodo_bytes(b"[ ] bad\x00line\n", "nul.altodo")
+        with self.assertRaises(FileOperationError):
+            split_altodo_text("[ ] bad\x00line\n", "nul")
+
+    def test_is_strict_int_excludes_bool(self) -> None:
+        self.assertTrue(is_strict_int(0))
+        self.assertTrue(is_strict_int(42))
+        self.assertFalse(is_strict_int(True))
+        self.assertFalse(is_strict_int(False))
+        self.assertFalse(is_strict_int("1"))
+
+
+class TestDateFormatAndInlineHelpers(unittest.TestCase):
+    """日付書式・インラインコード・フラグ・タグ・担当者・日付・#done のテスト。"""
+
+    def test_validate_date_format(self) -> None:
+        validate_date_format("%Y-%m-%d")
+        validate_date_format("%Y/%m/%d")
+        validate_date_format("%d.%m.%Y")
+        validate_date_format("%%%Y-%m-%d")
+        for bad in ("", "%Y-%m", "%Y-%Y-%m-%d", "%Y-%m-%d-%d", 123):
+            with self.assertRaises(CliUsageError):
+                validate_date_format(bad)  # type: ignore[arg-type]
+
+    def test_parse_date_with_format(self) -> None:
+        self.assertEqual(parse_date_with_format("2024-02-29"), date(2024, 2, 29))
+        self.assertIsNone(parse_date_with_format("2025-02-29"))
+        self.assertIsNone(parse_date_with_format("2026-02-30"))
+        self.assertEqual(
+            parse_date_with_format("31/01/2026", "%d/%m/%Y"),
+            date(2026, 1, 31),
+        )
+        self.assertIsNone(parse_date_with_format("2026-01-01", "%Y/%m/%d"))
+
+    def test_mask_inline_code(self) -> None:
+        self.assertEqual(mask_inline_code("no ticks"), "no ticks")
+        self.assertEqual(
+            mask_inline_code("[ ] `#work` #real"),
+            "[ ]         #real",
+        )
+        # 複数バッククォートと内部の単一バッククォート
+        self.assertEqual(
+            mask_inline_code("[ ] ``a ` #work` b`` #real"),
+            "[ ]                  #real",
+        )
+        # 未閉バッククォートはマスクしない
+        self.assertEqual(
+            mask_inline_code("[ ] `unclosed #work"),
+            "[ ] `unclosed #work",
+        )
+        # 長さ不一致のバッククォートは閉じない
+        self.assertEqual(
+            mask_inline_code("[ ] ``a #work ` b"),
+            "[ ] ``a #work ` b",
+        )
+        # 末尾の単独バッククォートおよび末尾でちょうど閉じるインラインコード
+        self.assertEqual(mask_inline_code("[ ] a`"), "[ ] a`")
+        self.assertEqual(mask_inline_code("[ ] `#work`"), "[ ]        ")
+
+    def test_parse_flags(self) -> None:
+        self.assertEqual(parse_flags("task"), (False, 0))
+        self.assertEqual(parse_flags("+ task"), (True, 0))
+        self.assertEqual(parse_flags("! task"), (False, 1))
+        self.assertEqual(parse_flags("!! task"), (False, 2))
+        self.assertEqual(parse_flags("!!! task"), (False, 3))
+        self.assertEqual(parse_flags("!!!! task"), (False, 3))
+        self.assertEqual(parse_flags("+ !! task"), (True, 2))
+        self.assertEqual(parse_flags("!!! + task"), (True, 3))
+        # スペースなし・2 回目は無視
+        self.assertEqual(parse_flags("+task"), (False, 0))
+        self.assertEqual(parse_flags("!task"), (False, 0))
+        self.assertEqual(parse_flags("+ + task"), (True, 0))
+        self.assertEqual(parse_flags("! !! task"), (False, 1))
+
+    def test_extract_tags_strict(self) -> None:
+        self.assertEqual(
+            extract_tags('[ ] a #work #k:v #q:"a b" #empty:"" #A_1-b'),
+            [
+                ("work", None),
+                ("k", "v"),
+                ("q", "a b"),
+                ("empty", ""),
+                ("A_1-b", None),
+            ],
+        )
+        # Q3: 末尾境界厳密化・インラインコード除外
+        self.assertEqual(
+            extract_tags(
+                '[ ] #work, (#paren) x#mid #k:"a b"xyz #k:"unclosed `#code` #ok'
+            ),
+            [("ok", None)],
+        )
+        self.assertEqual(
+            extract_done_tag_value(
+                [("work", None), ("DONE", "2026-10-01"), ("done", "2026-10-02")]
+            ),
+            "2026-10-01",
+        )
+        self.assertIsNone(extract_done_tag_value([("done", None)]))
+        self.assertIsNone(
+            extract_done_tag_value([("other", "2026-10-01"), ("done", None)])
+        )
+
+    def test_extract_persons_strict(self) -> None:
+        self.assertEqual(
+            extract_persons("@alice @田中 `@code` https://ex.com/a@b @[x] @]y"),
+            ["alice", "田中"],
+        )
+
+    def test_extract_dates_strict(self) -> None:
+        self.assertEqual(
+            extract_dates("[ ] 2026-01-05 -> 2026-01-20 #work"),
+            (date(2026, 1, 5), date(2026, 1, 20)),
+        )
+        self.assertEqual(
+            extract_dates("[ ] -> 2026-02-28"),
+            (None, date(2026, 2, 28)),
+        )
+        self.assertEqual(
+            extract_dates("[ ] 2026-02-01 ->"),
+            (date(2026, 2, 1), None),
+        )
+        # スペース不足・無効日付・インラインコード内は除外
+        self.assertEqual(
+            extract_dates("[ ] a->2026-01-01 2026-01-01x -> `-> 2026-03-01` -> 2026-02-30"),
+            (None, None),
+        )
+        # カスタム日付書式
+        self.assertEqual(
+            extract_dates("[ ] 2026/05/01 -> 2026/05/10", "%Y/%m/%d"),
+            (date(2026, 5, 1), date(2026, 5, 10)),
+        )
+
+    def test_resolve_done_date_with_timezone_and_overflow(self) -> None:
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Asia/Tokyo"
+        if hasattr(time, "tzset"):
+            time.tzset()
+        try:
+            # 2026-10-02T20:00:00Z は JST では 2026-10-03 05:00:00
+            self.assertEqual(
+                resolve_done_date("2026-10-02T20:00:00Z"), date(2026, 10, 3)
+            )
+            self.assertEqual(
+                resolve_done_date("2026-10-02T20:00:00+0000"), date(2026, 10, 3)
+            )
+            self.assertEqual(
+                resolve_done_date("2026-10-03T01:00:00+09:00"), date(2026, 10, 3)
+            )
+            # オフセットなしは記載暦日そのまま
+            self.assertEqual(
+                resolve_done_date("2026-10-02T23:59:59"), date(2026, 10, 2)
+            )
+            self.assertEqual(resolve_done_date("2026-10-02"), date(2026, 10, 2))
+            self.assertIsNone(resolve_done_date("2026-10-02T25:00:00"))
+            self.assertIsNone(resolve_done_date("2026-02-30"))
+            # Unix 秒 (1790971200 = 2026-10-02T20:00:00Z → JST 2026-10-03)
+            self.assertEqual(
+                resolve_done_date("1790971200"), date(2026, 10, 3)
+            )
+            # 範囲外巨大 Unix 秒は例外にせず None
+            self.assertIsNone(resolve_done_date("99999999999999999999"))
+            # 8 桁以下は Unix 秒とみなさない
+            self.assertIsNone(resolve_done_date("12345678"))
+            # date_format フォールバック
+            self.assertEqual(
+                resolve_done_date("03/10/2026", "%d/%m/%Y"), date(2026, 10, 3)
+            )
+            self.assertIsNone(resolve_done_date(""))
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            if hasattr(time, "tzset"):
+                time.tzset()
+
+
+class TestParseDocument(unittest.TestCase):
+    """文書全体の 1 パス解析（Q1〜Q6）のテスト。"""
+
+    def test_q1_strict_task_and_comment_lines(self) -> None:
+        lines = [
+            "[ ] open",
+            "[@] progress",
+            "[w] waiting",
+            "[x] done",
+            "[~] cancelled",
+            "[x]",  # 行末直後 OK
+            "[] empty brackets",
+            "[X] uppercase",
+            "[W] uppercase",
+            "[ ]nospace",
+            "[x](https://example.com)",
+            "\t[ ] tab indent",
+            "/// valid comment",
+            "///",
+            "///nospace",
+            "\t/// tab comment",
+        ]
+        doc = parse_document(lines)
+        self.assertEqual(doc.lines[0].kind, LineKind.TASK)
+        self.assertEqual(doc.lines[0].state, TaskState.OPEN)
+        self.assertEqual(doc.lines[1].state, TaskState.PROGRESS)
+        self.assertEqual(doc.lines[2].state, TaskState.WAITING)
+        self.assertEqual(doc.lines[3].state, TaskState.DONE)
+        self.assertEqual(doc.lines[4].state, TaskState.CANCELLED)
+        self.assertEqual(doc.lines[5].kind, LineKind.TASK)
+        self.assertEqual(doc.lines[5].body, "")
+        for idx in (6, 7, 8, 9, 10, 11, 13, 14, 15):
+            self.assertEqual(
+                doc.lines[idx].kind, LineKind.OTHER, f"line {idx} should be OTHER"
+            )
+        self.assertEqual(doc.lines[12].kind, LineKind.COMMENT)
+        self.assertEqual(doc.lines[12].body, "valid comment")
+
+    def test_q2_multiline_comments_and_comment_code_fence(self) -> None:
+        lines = [
+            "[ ] parent",
+            "    comment line 1",
+            "    ",  # M スペースのみ行は継続
+            "    ```python",
+            "        def f():",
+            "",  # 0 文字空行もフェンス内なので継続
+            "    [ ] not a task inside fence",
+            "    ```",
+            "    comment line after fence",
+            "    /// child single comment",
+            "        nested mlc",
+            "  two spaces ends mlc",
+        ]
+        doc = parse_document(lines)
+        self.assertEqual(doc.lines[0].multiline_comment_range, (1, 8))
+        for idx in range(1, 9):
+            self.assertEqual(doc.lines[idx].kind, LineKind.MULTILINE_COMMENT)
+        self.assertTrue(doc.lines[3].in_comment_fence)
+        self.assertTrue(doc.lines[5].in_comment_fence)
+        self.assertTrue(doc.lines[6].in_comment_fence)
+        self.assertTrue(doc.lines[7].in_comment_fence)
+        self.assertFalse(doc.lines[8].in_comment_fence)
+        self.assertEqual(doc.lines[9].kind, LineKind.COMMENT)
+        self.assertEqual(doc.lines[9].multiline_comment_range, (10, 10))
+        self.assertEqual(doc.lines[10].kind, LineKind.MULTILINE_COMMENT)
+        self.assertEqual(doc.lines[11].kind, LineKind.OTHER)
+
+    def test_top_level_fenced_code_block_and_info_string_rule(self) -> None:
+        lines = [
+            "   ```bash",  # 3 スペース開始フェンス（有効）
+            "# Not a heading",
+            "    ```",  # 4 スペースはトップレベル終了フェンスにならない
+            "[ ] still inside fence",
+            "   ```",  # 3 スペース終了フェンス（有効）
+            "    ```",  # 4 スペースはトップレベル開始フェンスにならない
+            "```foo`bar",  # info string に ` を含むため開始フェンスではない
+            "[ ] real task",
+            "~~~",
+            "[ ] unclosed fence to EOF",
+        ]
+        doc = parse_document(lines)
+        for idx in range(0, 5):
+            self.assertEqual(doc.lines[idx].kind, LineKind.CODE_BLOCK)
+        self.assertEqual(doc.lines[5].kind, LineKind.OTHER)
+        self.assertEqual(doc.lines[6].kind, LineKind.OTHER)
+        self.assertEqual(doc.lines[7].kind, LineKind.TASK)
+        self.assertEqual(doc.lines[8].kind, LineKind.CODE_BLOCK)
+        self.assertEqual(doc.lines[9].kind, LineKind.CODE_BLOCK)
+        self.assertEqual(doc.headings, [])
+
+    def test_headings_setext_paths_and_ancestors(self) -> None:
+        lines = [
+            "Project A",
+            "=========",
+            "[ ] root task -> 2026-01-01",
+            "    [ ] child task",
+            "    /// child comment",
+            "        comment mlc",
+            "## Sub Section ##",
+            "    [ ] indented after heading has no parent",
+            "Sub Setext",
+            "----------",
+            "[ ] under sub setext",
+        ]
+        doc = parse_document(lines)
+        self.assertEqual(len(doc.headings), 3)
+        self.assertEqual(doc.headings[0].level, 1)
+        self.assertEqual(doc.headings[0].text, "Project A")
+        self.assertTrue(doc.headings[0].is_setext)
+        self.assertEqual(doc.headings[0].underline_idx, 1)
+        self.assertEqual(doc.headings[0].section_end, 10)
+        self.assertEqual(doc.headings[0].direct_end, 5)
+
+        self.assertEqual(doc.headings[1].level, 2)
+        self.assertEqual(doc.headings[1].text, "Sub Section")
+        self.assertEqual(
+            doc.headings[1].path, ((1, "Project A"), (2, "Sub Section"))
+        )
+        self.assertEqual(doc.headings[1].section_end, 7)
+
+        self.assertEqual(doc.headings[2].level, 2)
+        self.assertEqual(doc.headings[2].text, "Sub Setext")
+        self.assertEqual(
+            doc.heading_path_for_line(10), ((1, "Project A"), (2, "Sub Setext"))
+        )
+
+        # 親子タスク索引と見出しリセット
+        self.assertIsNone(doc.lines[2].parent_task_idx)
+        self.assertIsNone(doc.lines[2].root_task_idx)
+        self.assertEqual(doc.lines[3].parent_task_idx, 2)
+        self.assertEqual(doc.lines[3].root_task_idx, 2)
+        self.assertEqual(doc.lines[4].parent_task_idx, 2)
+        self.assertEqual(doc.lines[4].root_task_idx, 2)
+        # line 5 (indent 8) の直近のインデント浅タスクは line 3 (indent 4)
+        self.assertEqual(doc.lines[5].parent_task_idx, 3)
+        self.assertEqual(doc.lines[5].root_task_idx, 2)
+        # 見出しでリセットされる
+        self.assertIsNone(doc.lines[7].parent_task_idx)
+        self.assertIsNone(doc.lines[7].root_task_idx)
+
+        # Q4: 見出し行のインライン要素はフィルタ対象外
+        doc_h = parse_document(["# Heading #tag @alice -> 2026-01-01"])
+        self.assertEqual(doc_h.line_tags(0), [])
+        self.assertEqual(doc_h.line_persons(0), [])
+        self.assertEqual(doc_h.line_dates(0), (None, None))
+
+        # 兄弟タスク・インデント 0 後続タスク・インデント 0 /// 行の親子・ルート境界
+        doc_sib = parse_document(
+            [
+                "[ ] root 1",
+                "    [ ] child 1",
+                "    [ ] child 2",
+                "[ ] root 2",
+                "/// top comment",
+            ]
+        )
+        self.assertEqual(doc_sib.lines[2].parent_task_idx, 0)
+        self.assertIsNone(doc_sib.lines[3].parent_task_idx)
+        self.assertIsNone(doc_sib.lines[3].root_task_idx)
+        self.assertIsNone(doc_sib.lines[4].parent_task_idx)
+        self.assertIsNone(doc_sib.lines[4].root_task_idx)
+
+
+if __name__ == "__main__":
+    unittest.main()

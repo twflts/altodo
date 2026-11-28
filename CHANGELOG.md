@@ -7,6 +7,12 @@
 
 ### 互換性に影響する変更
 
+- タスク行と 1 行コメント行の判定をフォーマット仕様どおり厳密化した。タスク行は半角スペースインデント・小文字 5 状態（`[ ]`、`[@]`、`[w]`、`[x]`、`[~]`）・直後の半角スペース 1 文字または行末を必須とし、`[]`、`[ ]foo`、`[X]`、`[x](url)`、タブインデントはタスク行として扱わない。1 行コメント行も半角スペースインデントのみとする
+- タグ抽出と色付けでタグ末尾の空白または行末を必須とした（`#work,` や `#k:"a b"xyz` は一致しない）。また、フィルタ抽出（タグ・担当者・日付・`#done`）でもインラインコード（バッククォート囲み）内を除外する
+- 日付フィルタ（`due-date:`、`start-date:`、`done-date:`）の対象行をタスク行と `///` コメント行のみに統一した（見出し内の日付は色付けのみ）
+- DSL の `not:` への複数オペランド（例: `not:open,done`）および `between:START:END` の範囲逆転（`START > END`）をコンパイル時エラーとした
+- `#done` タグの時差付き ISO 8601（`Z` や `±HH:MM`）をローカルタイムゾーンの暦日へ変換して比較するよう修正した（UTC 記録時の最大 1 日誤差を解消）
+- 完了・廃止タスクの移動で、コードブロック内の `#` 行を見出しと誤認しないよう修正し、Setext 見出しを ATX 形式へ正規化し、親見出しの階層パスを done ファイルへ保持するよう変更した
 - DSL の `tag:`、`has-any-tag:`、`has-all-tags:`、`tag-value:` は、色付けと動的フィルタの一覧と同じタグの定義を使う。`#` は行頭または空白の直後、名前は英数字、`_`、`-` である。`tag:java` は、`#java-x`、`x#java`、`(#java)`、URL の `#java` に一致しなくなった
 - DSL の `person:`、`has-any-person:` は、名前を次の空白までとして、全体に一致させる。`person:bob` は、`@bob,`、`@bob.`、`@bob.smith` に一致しなくなった（`@Bob` には一致する）
 - 動的フィルタの担当者とタグは、大文字小文字を区別せず、最初に現れた表記の 1 つにまとめる。`:sort-by "alpha"` も大文字小文字を区別しない
@@ -54,6 +60,10 @@
 
 ### 追加
 
+- DSL の拡張: 優先度段階フィルタ `priority:SPEC`（`1`〜`3`・`>=2` 等）、完了日フィルタ `done-date:CONDITION`、および括弧付き論理式構文（例: `(open or progress) and text:"a, b"`、`not` > `and` > `or`、ネスト上限 64、従来 `and:`/`or:`/`not:` 構文との後方互換）を追加した
+- 複数行コメント内のフェンス付きコードブロック（同じインデントで開始する `` ``` `` / `~~~`）について、対応する終了フェンスまで深いインデント行・0 文字空行・状態マーク行を含めて複数行コメントとして継続する規則を仕様および実装へ追加した
+- 一括移動（`altodo-move-all-done-tasks`）で、移動対象をすべて収集してから done ファイルへ 1 回で原子的に書き込むよう最適化した
+- 変異テスト実行スクリプト（`scripts/mutate-elisp.py`）を追加した
 - 調査用のコマンド（`altodo-debug.el`）: 行の診断（`altodo-debug-describe-line`）、DSL パターンの診断（`altodo-debug-explain-pattern`）、関数の追跡（`altodo-debug-trace`）、性能の測定（`altodo-debug-profile`）、不具合の報告用の情報（`altodo-debug-report`）。バッチ用に `scripts/debug-line.sh` と `scripts/debug-pattern.sh`。`doc/debug.md` を参照
 - `altodo-filter-by-pattern`: DSL パターンに一致する行だけを表示する。`altodo-filter-show-*` は、DSL を使う実装に統一した（`altodo-filter-show-overdue` が `altodo-date-format` に依存しなくなった）
 - `altodo-sidebar-focus-after-activation` を実装した。非 nil のとき、サイドバーでフィルタを選んだ後に、ソースのウィンドウへフォーカスを移す

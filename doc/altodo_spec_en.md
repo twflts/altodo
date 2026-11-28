@@ -85,7 +85,7 @@ Below is an example of tasks written in altodo format.
 
 altodo is a TODO format that can be embedded in Markdown (CommonMark).
 The design avoids conflicts with other Markdown (CommonMark) syntax (headings, lists, code blocks, etc.), so Markdown (CommonMark) syntax including inline elements can be used as-is.
-Text with altodo syntax inside inline code (enclosed in backticks) or a fenced code block is treated the same as Markdown (CommonMark) code and does not have the effect of altodo syntax.
+Text with altodo syntax (tags, person tags, dates, task marks, etc.) inside inline code (enclosed in backticks) or a fenced code block is treated the same as Markdown (CommonMark) code and does not have the effect of altodo syntax for either highlighting or filtering.
 However, because altodo expresses nesting and multi-line comments with indentation, indented task lines, single-line comment lines, and multi-line comments are never treated as Markdown (CommonMark) indented code blocks, even right after a blank line.
 
 
@@ -93,10 +93,10 @@ However, because altodo expresses nesting and multi-line comments with indentati
 
 #### 3.2.1 Task Lines and Single-line Comment Lines
 
-A task line must start with one of `[ ]`, `[x]`, `[@]`, `[w]`, or `[~]` (collectively called __task state marks__), which indicate the task status.
+A task line must start with one of `[ ]`, `[x]`, `[@]`, `[w]`, or `[~]` (lowercase only; collectively called __task state marks__), which indicate the task status.
 A single-line comment line starts with `///` (called __single-line comment mark__) and is treated as a detached note (a side remark, a review memo, etc.) that is not part of the task. A single-line comment line is a single line only.
-Immediately after each mark, one space is required.
-For subtasks, indentation with spaces is added from the beginning of the line.
+Immediately after each mark, one half-width space is required (a task line may also end immediately after the mark as an empty task line).
+For subtasks, indentation with half-width spaces is added from the beginning of the line (tabs are not used).
 
 __Example__
 
@@ -128,10 +128,11 @@ Subtasks can be nested infinitely.
 Multi-line comments are comment lines spanning multiple lines attached to a task line or single-line comment line.
 
 - The first line of a multi-line comment begins with the indentation of the previous task line or single-line comment line + 4 spaces, and attaches to that previous line. This rule applies without exception.
-- Every line with the same indentation as the first line, other than a task line, is part of the multi-line comment. This includes Markdown lists, links (`[text](URL)`), and fenced code blocks.
+- Every line with the same indentation as the first line, other than a task line or a single-line comment line (`/// `), is part of the multi-line comment. This includes Markdown lists, links (`[text](URL)`), and fenced code blocks.
 - Subsequent lines of a multi-line comment have the same indentation as the previous multi-line comment line. A line that keeps the indentation but contains only spaces is also part of the multi-line comment.
-- A multi-line comment ends with a line whose indentation is different (shallower or deeper), or a completely empty line (zero characters). There is no exception: a more deeply indented line, such as a nested Markdown list item, is not part of the multi-line comment.
-- A line starting with a task state mark is always a task line. To write text that starts with a task state mark as-is in a multi-line comment, enclose it in a fenced code block.
+- A multi-line comment ends with a line whose indentation is different (shallower or deeper), or a completely empty line (zero characters). Except inside a fenced code block, there is no exception: a more deeply indented line, such as a nested Markdown list item, is not part of the multi-line comment.
+- When a fenced code block (3 or more backticks or tildes) begins at the same indentation as the multi-line comment, all subsequent lines until a closing fence of the same character, at least the same length, and the same indentation remain part of the multi-line comment with altodo syntax disabled—including more deeply indented lines, completely empty lines (zero characters), and lines starting with a task state mark.
+- Outside a fenced code block, a line starting with a task state mark is always a task line. To write text that starts with a task state mark as-is in a multi-line comment, enclose it in a fenced code block.
 
 __Example__
 
@@ -177,7 +178,7 @@ Do not stack multiple `///` lines to write a task description. Use a multi-line 
 Task state marks for task lines are of the following types:
 
 | Mark | Type        | Category           | Details                                     |
-| ---- | ----------- | ------------------ | ------------------------------------------- |
+|------|-------------|--------------------|---------------------------------------------|
 | [ ]  | Open        | Open (In Progress) | Task not yet started                        |
 | [@]  | In Progress | Open (In Progress) | Task currently in progress or being handled |
 | [w]  | Waiting     | Open (In Progress) | Task on hold (waiting state)                |
@@ -247,6 +248,7 @@ __Example__
 Inline elements specific to the altodo format are described below. For Markdown inline formatting, refer to the Markdown specification.
 altodo inline elements can be embedded in altodo task lines, single-line comment lines, and Markdown headings.
 When placed elsewhere, they are treated as normal text.
+Inline elements in Markdown headings are for display and highlighting only; filter matching targets task lines and single-line comment lines.
 
 
 #### 3.5.1 Tags
@@ -336,12 +338,12 @@ __Example__
 
 ```
 [ ] Task @smith to confirm
-[ ] Meeting @田中 @会社 2026-02-15
+[ ] Meeting @田中 @会社 -> 2026-02-15
 [ ] Shopping @school nearby
 [ ] Review request @john @mary
 ```
 
-__Usage__
+Main uses are as follows:
 
 - Specify assignee
 - Specify location

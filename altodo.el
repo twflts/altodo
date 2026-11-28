@@ -56,6 +56,7 @@
 (require 'markdown-mode)
 (require 'cl-lib)
 (require 'calendar)
+(require 'parse-time)
 (require 'altodo-calendar)
 
 ;; Variables defined later in this file.  A `let' of a variable that is not
@@ -108,13 +109,13 @@ Note: \\='dep\\=' is handled separately by altodo--dep-tag-matcher.")
   "All valid task state characters.")
 
 (defconst altodo-task-regex
-  (format "^\\([ ]*\\)\\[\\([%s ]?\\)\\]\\(.*\\)$"
+  (format "^\\([ ]*\\)\\[\\([%s ]\\)\\]\\( .*\\|\\)$"
           (regexp-quote altodo-task-state-chars))
   "Regular expression for matching task lines.
 Generated from the state constants.")
 
 (defconst altodo-comment-regex
-  (format "^\\([ \t]*\\)%s \\(.*\\)$" (regexp-quote altodo-comment-marker))
+  (format "^\\([ ]*\\)%s \\(.*\\)$" (regexp-quote altodo-comment-marker))
   "Regular expression for matching comment lines.
 Generated from the comment marker.")
 
@@ -137,8 +138,9 @@ Generated from the special tag names.")
   "Regular expression for matching DSL logic operators.")
 
 (defconst altodo--dsl-arg-types
-  '("tag" "person" "text" "regexp" "level" "heading" "multiline-comment-contains"
-    "due-date" "start-date" "tag-value" "parent-task-regexp" "root-task-regexp"
+  '("tag" "person" "priority" "text" "regexp" "level" "heading"
+    "multiline-comment-contains" "due-date" "start-date" "done-date"
+    "tag-value" "parent-task-regexp" "root-task-regexp"
     "state-any" "has-any-flag" "has-any-tag" "has-any-person" "has-all-tags")
   "List of valid DSL argument types.")
 
@@ -252,9 +254,58 @@ Matches #tag:value or #tag:\"value with spaces\".
 Matches # only when preceded by whitespace or at beginning of line.")
 
 (defconst altodo-tag-without-value-regex
-  "\\(?:^\\|[ \t]\\)\\(#[a-zA-Z0-9_-]+\\)\\b"
+  "\\(?:^\\|[ \t]\\)\\(#[a-zA-Z0-9_-]+\\)"
   "Regular expression for matching tags without values.
-Matches # only when preceded by whitespace or at beginning of line.")
+Matches # only when preceded by whitespace or at beginning of line.
+Callers verify that the match ends at whitespace or end of line.")
+
+(defun altodo--tag-end-ok-p (pos)
+  "Return non-nil if POS in the current buffer is whitespace or end of line."
+  (let ((ch (char-after pos)))
+    (or (null ch) (memq ch '(?\s ?\t ?\n)))))
+
+(defun altodo--string-tag-end-ok-p (str pos)
+  "Return non-nil if POS in STR is at end of string or whitespace."
+  (or (>= pos (length str))
+      (memq (aref str pos) '(?\s ?\t))))
+
+(defun altodo--mask-inline-code (str)
+  "Return STR with CommonMark inline code spans replaced by underscores.
+Length and character positions are preserved so tag, person, and date
+matching never hits inside backtick spans.  Returns STR unchanged if it
+contains no backtick."
+  (if (not (string-search "`" str))
+      str
+    (let ((len (length str))
+          (out (copy-sequence str))
+          (i 0))
+      (while (< i len)
+        (if (/= (aref str i) ?`)
+            (setq i (1+ i))
+          (let ((start i)
+                (ticks 0))
+            (while (and (< i len) (= (aref str i) ?`))
+              (setq ticks (1+ ticks) i (1+ i)))
+            (let ((j i)
+                  (close-end nil))
+              (while (and (< j len) (not close-end))
+                (if (/= (aref str j) ?`)
+                    (setq j (1+ j))
+                  (let ((run-start j)
+                        (run 0))
+                    (while (and (< j len) (= (aref str j) ?`))
+                      (setq run (1+ run) j (1+ j)))
+                    (when (= run ticks)
+                      (setq close-end j))
+                    (ignore run-start))))
+              (if close-end
+                  (progn
+                    (dotimes (k (- close-end start))
+                      (aset out (+ start k) ?_))
+                    (setq i close-end))
+                ;; Unmatched opener: leave these backticks untouched.
+                nil)))))
+      out)))
 
 (defcustom altodo-date-format nil
   "Date format string for parsing dates.
@@ -861,18 +912,23 @@ a space or the end of the line after it.  DATE-REGEX is as for
           "\\) ->\\(?: \\|$\\)"))
 
 (defun altodo--date-line-p ()
-  "Return non-nil if dates are recognized in the current line.
-Dates are an element of the task lines, the \"///\" comment lines and the
-headings.  They are not an element of a multi-line comment, which is text of
-the task above it, nor of a fenced code block."
+  "Return non-nil if dates are highlighted on the current line.
+Dates are highlighted on task lines, `///' comment lines, and headings.
+They are not recognized in a multi-line comment or a fenced code block."
   (save-excursion
     (beginning-of-line)
-    (and (not (altodo--in-fenced-code-block-p))
-         (or (looking-at altodo-task-regex)
-             (looking-at altodo-comment-regex)
-             (looking-at "^#+[ \t]+")
-             (altodo--line-heading-p))
-         t)))
+    (let ((case-fold-search nil))
+      (and (not (altodo--in-fenced-code-block-p))
+           (or (looking-at altodo-task-regex)
+               (looking-at altodo-comment-regex)
+               (looking-at "^#+[ \t]+")
+               (altodo--line-heading-p))
+           t))))
+
+(defun altodo--filter-date-line-p ()
+  "Return non-nil if dates are matched by filters on the current line.
+Filter date conditions target task lines and `///' comment lines only."
+  (or (altodo--task-p) (altodo--comment-p)))
 
 (defun altodo--in-inline-code-p (position)
   "Return non-nil if POSITION is in an inline code span of Markdown.
@@ -1026,10 +1082,12 @@ skipped candidates is not limited: each search moves point forward."
     (while (and (not found)
                 (< (point) limit)
                 (re-search-forward
-                 "\\(?:^\\|[ \t]\\)\\(#[a-zA-Z0-9_-]+\\)\\b" limit t))
-      (let ((tag-start (match-beginning 1)))
+                 "\\(?:^\\|[ \t]\\)\\(#[a-zA-Z0-9_-]+\\)" limit t))
+      (let ((tag-start (match-beginning 1))
+            (tag-end (match-end 1)))
         (setq found (save-match-data
-                      (and (altodo--inline-line-p t)
+                      (and (altodo--tag-end-ok-p tag-end)
+                           (altodo--inline-line-p t)
                            (not (altodo--in-inline-code-p tag-start))
                            t)))))
     found))
@@ -1042,10 +1100,12 @@ their number."
     (while (and (not found)
                 (< (point) limit)
                 (re-search-forward
-                 "\\(?:^\\|[ \t]\\)\\(#[a-zA-Z0-9_-]+\\):\\([^[:space:]]+\\)" limit t))
-      (let ((tag-start (match-beginning 1)))
+                 altodo-tag-with-value-regex limit t))
+      (let ((tag-start (match-beginning 1))
+            (val-end (match-end 2)))
         (setq found (save-match-data
-                      (and (altodo--inline-line-p t)
+                      (and (altodo--tag-end-ok-p val-end)
+                           (altodo--inline-line-p t)
                            (not (altodo--in-inline-code-p tag-start))
                            t)))))
     found))
@@ -1799,14 +1859,117 @@ Supports both markdown headers and altodo tasks/comments/multiline-comments."
 
 ;; === Functions that judge multi-line comments ===
 
+(defvar-local altodo--fence-state-cache nil
+  "Cached fence state per line as (KEY . TABLE), or nil.
+TABLE maps `line-beginning-position' to \\='top-fence for lines inside a
+top-level fenced code block, or to the positive integer comment indent for
+lines inside a fenced code block started within a multi-line comment.")
+
+(defun altodo--compute-fence-state-table ()
+  "Scan the buffer once and return a hash table of fenced code block lines.
+Maps `line-beginning-position' to \\='top-fence or a positive integer
+indicating the multi-line comment indentation that owns the fenced block."
+  (let ((table (make-hash-table :test 'eql))
+        (in-fence nil)     ; nil or (KIND CHAR LEN OWNER-INDENT)
+        (comment-indent nil)
+        (prev-owner-indent nil))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char (point-min))
+        (let ((case-fold-search nil))
+          (while (not (eobp))
+            (let ((line-pos (point)))
+              (cond
+               ;; Inside an open fenced code block.
+               (in-fence
+                (let* ((kind (nth 0 in-fence))
+                       (ch (nth 1 in-fence))
+                       (flen (nth 2 in-fence))
+                       (owner (nth 3 in-fence))
+                       (close-re
+                        (if (eq kind 'top)
+                            (format "^ \\{0,3\\}%c\\{%d,\\}[ \t]*$" ch flen)
+                          (format "^ \\{%d\\}%c\\{%d,\\}[ \t]*$" owner ch flen))))
+                  (puthash line-pos (if (eq kind 'top) 'top-fence owner) table)
+                  (when (looking-at close-re)
+                    (setq in-fence nil)
+                    (when (eq kind 'comment)
+                      (setq comment-indent owner
+                            prev-owner-indent nil)))))
+               ;; Top-level fenced code block opener (0-3 spaces).
+               ((looking-at "^ \\{0,3\\}\\(`\\{3,\\}\\|~\\{3,\\}\\)")
+                (let* ((fence (match-string 1))
+                       (ch (aref fence 0))
+                       (flen (length fence)))
+                  (if (and (= ch ?`)
+                           (string-search "`" (buffer-substring-no-properties
+                                               (match-end 1) (line-end-position))))
+                      ;; Backtick info string cannot contain backticks.
+                      (setq comment-indent nil prev-owner-indent nil)
+                    (puthash line-pos 'top-fence table)
+                    (setq in-fence (list 'top ch flen nil)
+                          comment-indent nil
+                          prev-owner-indent nil))))
+               ;; Task or single-line comment outside fences.
+               ((or (looking-at altodo-task-regex)
+                    (looking-at altodo-comment-regex))
+                (setq prev-owner-indent (altodo--leading-spaces)
+                      comment-indent nil))
+               ;; Completely empty line ends multi-line comment.
+               ((looking-at "^$")
+                (setq comment-indent nil
+                      prev-owner-indent nil))
+               ;; Possible multi-line comment line (and comment-level fence).
+               (t
+                (let* ((indent (altodo--leading-spaces))
+                       (expected (or comment-indent
+                                     (and prev-owner-indent
+                                          (+ prev-owner-indent
+                                             altodo-indent-size)))))
+                  (if (and expected (> indent 0) (= indent expected))
+                      (progn
+                        (setq comment-indent indent
+                              prev-owner-indent nil)
+                        (when (looking-at
+                               (format "^ \\{%d\\}\\(`\\{3,\\}\\|~\\{3,\\}\\)"
+                                       indent))
+                          (let* ((fence (match-string 1))
+                                 (ch (aref fence 0))
+                                 (flen (length fence)))
+                            (unless (and (= ch ?`)
+                                         (string-search
+                                          "`"
+                                          (buffer-substring-no-properties
+                                           (match-end 1) (line-end-position))))
+                              (puthash line-pos indent table)
+                              (setq in-fence (list 'comment ch flen indent))))))
+                    (setq comment-indent nil
+                          prev-owner-indent nil))))))
+            (forward-line 1)))))
+    table))
+
+(defun altodo--line-fence-state ()
+  "Return the fenced code block state of the current line, or nil.
+Returns \\='top-fence for a top-level fenced code block, a positive integer
+for a fenced code block inside a multi-line comment (its indent), or nil."
+  (when (altodo--fence-marker-in-buffer-p)
+    (let ((key (list (buffer-chars-modified-tick) (point-min) (point-max))))
+      (unless (equal (car altodo--fence-state-cache) key)
+        (setq altodo--fence-state-cache
+              (cons key (altodo--compute-fence-state-table))))
+      (gethash (line-beginning-position) (cdr altodo--fence-state-cache)))))
+
 (defun altodo--in-fenced-code-block-p ()
   "Return non-nil if point is in a fenced code block (``` or ~~~).
+Includes fenced code blocks started inside a multi-line comment.
 Indented code blocks of Markdown are not counted: altodo uses indentation
 for nesting and multi-line comments, so an indented line is never a code
 block, even right after a blank line."
   (and (altodo--fence-marker-in-buffer-p)
-       (save-match-data
-         (and (markdown-get-enclosing-fenced-block-construct) t))))
+       (or (and (altodo--line-fence-state) t)
+           (save-match-data
+             (and (markdown-get-enclosing-fenced-block-construct) t)))))
 
 (defvar-local altodo--fence-marker-cache nil
   "Whether the buffer may have a fenced block, as (KEY . BOOLEAN), or nil.
@@ -1845,16 +2008,18 @@ the fontification slower, is not needed."
 A line inside a fenced code block is not."
   (save-excursion
     (beginning-of-line)
-    (and (or (looking-at altodo-task-regex)
-             (looking-at altodo-comment-regex))
-         (not (altodo--in-fenced-code-block-p)))))
+    (let ((case-fold-search nil))
+      (and (or (looking-at altodo-task-regex)
+               (looking-at altodo-comment-regex))
+           (not (altodo--in-fenced-code-block-p))))))
 
 (defun altodo--multiline-comment-indent-ok-p (indent)
   "Return non-nil if the lines above make an INDENT-space line a comment.
-Going up through the lines with the same indentation, the first task or
-`///' line found must be indented by `altodo-indent-size' spaces less
-than INDENT.  A completely empty line, or a line with another indentation,
-ends the search."
+Going up through the lines with the same indentation (including fenced code
+blocks owned by that comment indent), the first task or `///' line found
+must be indented by `altodo-indent-size' spaces less than INDENT.  A
+completely empty line outside a comment fence, or a line with another
+indentation, ends the search."
   (save-excursion
     (let ((result nil)
           (done nil))
@@ -1862,14 +2027,18 @@ ends the search."
         (if (bobp)
             (setq done t)
           (forward-line -1)
-          (cond
-           ((altodo--task-or-comment-line-p)
-            (setq result (= indent (+ (altodo--leading-spaces)
-                                      altodo-indent-size))
-                  done t))
-           ((looking-at "^$") (setq done t))
-           ((= (altodo--leading-spaces) indent))
-           (t (setq done t)))))
+          (let ((fstate (altodo--line-fence-state)))
+            (cond
+             ((and (integerp fstate) (= fstate indent))
+              ;; Inside a fenced block belonging to this multi-line comment.
+              nil)
+             ((altodo--task-or-comment-line-p)
+              (setq result (= indent (+ (altodo--leading-spaces)
+                                        altodo-indent-size))
+                    done t))
+             ((looking-at "^$") (setq done t))
+             ((= (altodo--leading-spaces) indent))
+             (t (setq done t))))))
       result)))
 
 (defun altodo--multiline-comment-matcher-new (limit)
@@ -1877,7 +2046,8 @@ ends the search."
 Each match is one line, without its newline."
   (catch 'found
     (while (and (< (point) limit) (not (eobp)))
-      (if (and (looking-at " +")
+      (if (and (or (looking-at " +")
+                   (integerp (altodo--line-fence-state)))
                (altodo--multiline-comment-p))
           (let ((line-start (point))
                 (line-end (line-end-position)))
@@ -1895,16 +2065,23 @@ A multi-line comment line is indented by exactly `altodo-indent-size'
 spaces more than the task or `///' line above it, or has the same
 indentation as the multi-line comment line above it.  A line that
 contains only that many spaces is included.  Every line other than a task
-line qualifies, including Markdown lists, links and fenced code blocks.
-A completely empty line, or a line with another indentation, ends the
-comment."
+or `///' line qualifies, including Markdown lists, links and fenced code
+blocks.  Lines inside a fenced code block started at the comment indent
+continue the comment until the matching closing fence.  Outside a fenced
+code block, a completely empty line or a line with another indentation
+ends the comment."
   (save-excursion
     (beginning-of-line)
-    (let ((indent (altodo--leading-spaces)))
-      (and (> indent 0)
-           (not (altodo--task-p))
-           (not (altodo--comment-p))
-           (altodo--multiline-comment-indent-ok-p indent)))))
+    (let ((fstate (altodo--line-fence-state)))
+      (cond
+       ((integerp fstate) t)
+       ((eq fstate 'top-fence) nil)
+       (t
+        (let ((indent (altodo--leading-spaces)))
+          (and (> indent 0)
+               (not (altodo--task-p))
+               (not (altodo--comment-p))
+               (altodo--multiline-comment-indent-ok-p indent))))))))
 
 (defun altodo--multiline-comment-list-matcher (limit)
   "Match list items in multiline comments up to LIMIT.
@@ -1988,8 +2165,10 @@ Returns nil if in a code block.
 Returns t if current line is a task line, nil otherwise."
   (save-excursion
     (beginning-of-line)
-    (and (not (altodo--in-fenced-code-block-p))
-         (looking-at altodo-task-regex))))
+    (let ((case-fold-search nil))
+      (and (not (altodo--in-fenced-code-block-p))
+           (looking-at altodo-task-regex)
+           t))))
 
 (defun altodo--comment-p ()
   "Check if current line is a single-line comment.
@@ -1998,7 +2177,8 @@ Returns t if current line is a single-line comment, nil otherwise."
   (save-excursion
     (beginning-of-line)
     (and (not (altodo--in-fenced-code-block-p))
-         (looking-at altodo-comment-regex))))
+         (looking-at altodo-comment-regex)
+         t)))
 
 (defun altodo--empty-task-line-p ()
   "Check if current line is an empty task line ([ ] only).
@@ -2586,9 +2766,10 @@ Returns: list of line numbers to display (including heading and comment lines)"
 (defun altodo--line-state-p (state)
   "Return t if current line has STATE.
 STATE should be one of the altodo-state-* constants."
-  (and (looking-at (format "^[ \t]*\\[%s\\]" (regexp-quote state)))
-       ;; The pattern first: the check of the code block is slow.
-       (not (altodo--in-fenced-code-block-p))))
+  (let ((case-fold-search nil))
+    (and (looking-at (format "^[ ]*\\[%s\\]\\(?: \\|$\\)" (regexp-quote state)))
+         ;; The pattern first: the check of the code block is slow.
+         (not (altodo--in-fenced-code-block-p)))))
 
 (defun altodo--line-done-p ()
   "Return t if current line is a done task, nil otherwise."
@@ -2641,11 +2822,19 @@ TAG should be a string like \"priority\" (without #)."
   (save-excursion
     (beginning-of-line)
     (when (or (altodo--task-p) (altodo--comment-p))
-      (when (re-search-forward (concat "\\(?:^\\|[ \t]\\)#" (regexp-quote tag)
-                                       ":\\(\"[^\"]*\"\\|[^[:space:]]+\\)")
-                                (line-end-position)
-                                t)
-        (altodo--extract-tag-value (match-string 1))))))
+      (let* ((raw (buffer-substring-no-properties
+                   (line-beginning-position) (line-end-position)))
+             (line (altodo--mask-inline-code raw))
+             (re (concat "\\(?:^\\|[ \t]\\)#" (regexp-quote tag)
+                         ":\\(\"[^\"]*\"\\|[^[:space:]]+\\)"))
+             (pos 0)
+             (found nil))
+        (while (and (not found) (string-match re line pos))
+          (let ((end (match-end 1)))
+            (if (altodo--string-tag-end-ok-p line end)
+                (setq found (altodo--extract-tag-value (match-string 1 line)))
+              (setq pos (1+ (match-beginning 0))))))
+        found))))
 
 (defun altodo--line-has-tag-value-p (tag value)
   "Return t if current line has TAG with VALUE.
@@ -2677,24 +2866,63 @@ VALUE should be a number."
        ((eq op '<=) (<= actual-num value))
        (t nil)))))
 
-(defun altodo--line-has-priority-p ()
-  "Return t if current line has priority flag (!), nil otherwise.
-Priority flag can be one or more \\='!\\=' characters followed by a space.
-It may follow a star flag."
+(defun altodo--line-priority-level ()
+  "Return priority level (1 to 3) of current task or `///' line, or nil."
   (save-excursion
     (beginning-of-line)
-    (when (and (looking-at altodo-task-regex)
-               (not (altodo--in-fenced-code-block-p)))
-      (and (nth 1 (altodo--parse-flags (match-string 3))) t))))
+    (let ((case-fold-search nil))
+      (when (not (altodo--in-fenced-code-block-p))
+        (cond
+         ((looking-at altodo-task-regex)
+          (nth 1 (altodo--parse-flags (match-string 3))))
+         ((looking-at altodo-comment-regex)
+          (nth 1 (altodo--parse-flags (match-string 2))))
+         (t nil))))))
+
+(defun altodo--parse-priority-condition (spec)
+  "Parse priority level SPEC and return a predicate function.
+SPEC is \"1\", \"2\", \"3\", or \"OP N\" where OP is one of >, <, =, >=, <=
+and N is 1, 2, or 3."
+  (let ((trimmed (string-trim spec)))
+    (cond
+     ((string-match "\\`\\([123]\\)\\'" trimmed)
+      (let ((target (string-to-number (match-string 1 trimmed))))
+        (lambda ()
+          (let ((lvl (altodo--line-priority-level)))
+            (and lvl (= lvl target))))))
+     ((string-match "\\`\\(>=\\|<=\\|>\\|<\\|=\\)[ \t]*\\([123]\\)\\'" trimmed)
+      (let ((op (intern (match-string 1 trimmed)))
+            (target (string-to-number (match-string 2 trimmed))))
+        (lambda ()
+          (let ((lvl (altodo--line-priority-level)))
+            (when lvl
+              (pcase op
+                ('> (> lvl target))
+                ('< (< lvl target))
+                ('= (= lvl target))
+                ('>= (>= lvl target))
+                ('<= (<= lvl target))))))))
+     (t (error "Invalid priority condition: %s (expected 1-3 or OP 1-3)" spec)))))
+
+(defun altodo--line-has-priority-p ()
+  "Return t if current task or `///' line has priority flag (!), nil otherwise.
+Priority flag can be one or more \\='!\\=' characters followed by a space.
+It may follow a star flag."
+  (and (altodo--line-priority-level) t))
 
 (defun altodo--line-has-star-p ()
-  "Return t if current line has star flag (+), nil otherwise.
+  "Return t if current task or `///' line has star flag (+), nil otherwise.
 It may follow a priority flag."
   (save-excursion
     (beginning-of-line)
-    (when (and (looking-at altodo-task-regex)
-               (not (altodo--in-fenced-code-block-p)))
-      (altodo--has-star-flag-p (match-string 3)))))
+    (let ((case-fold-search nil))
+      (when (not (altodo--in-fenced-code-block-p))
+        (cond
+         ((looking-at altodo-task-regex)
+          (altodo--has-star-flag-p (match-string 3)))
+         ((looking-at altodo-comment-regex)
+          (altodo--has-star-flag-p (match-string 2)))
+         (t nil))))))
 
 (defun altodo--line-has-any-tag-p (tags)
   "Return t if current line has any of the TAGS, nil otherwise.
@@ -2717,8 +2945,9 @@ TAGS should be a list of tag strings (without @)."
 (defun altodo--line-person-names ()
   "Return the names of the @persons of the current line, or nil.
 A person is `@' after a space or at the beginning of the text, followed by the
-name up to the next space, as in the dynamic filters.  The text is the task
-body of a task line or the text of a `///' line."
+name up to the next space, as in the dynamic filters.  Inline code spans are
+excluded.  The text is the task body of a task line or the text of a `///'
+line."
   (save-excursion
     (beginning-of-line)
     (let ((text (cond ((altodo--task-p) (altodo--line-task-body))
@@ -2727,6 +2956,7 @@ body of a task line or the text of a `///' line."
           (start 0)
           (names nil))
       (when text
+        (setq text (altodo--mask-inline-code text))
         (while (string-match altodo--person-in-body-regex text start)
           (let ((name (match-string 1 text)))
             (unless (string-match-p "\\`[][]" name)
@@ -2754,23 +2984,26 @@ PERSONS should be a list of person strings (without @)."
 (defun altodo--line-date-value (kind)
   "Return the date of KIND on the current line as \"YYYY-MM-DD\", or nil.
 KIND is `due' (\"-> DATE\") or `start' (\"DATE ->\").  The date is looked for
-only on the lines where dates are recognized (see `altodo--date-line-p'),
-with the spaces that the format specification requires, whatever
-`altodo-date-format' is."
+only on task lines and `///' comment lines (see `altodo--filter-date-line-p'),
+excluding inline code spans, with the spaces that the format specification
+requires, whatever `altodo-date-format' is."
   (save-excursion
     (beginning-of-line)
-    (when (altodo--date-line-p)
-      (let* ((regex-info (altodo--date-regex-info))
+    (when (altodo--filter-date-line-p)
+      (let* ((raw (buffer-substring-no-properties
+                   (line-beginning-position) (line-end-position)))
+             (line (altodo--mask-inline-code raw))
+             (regex-info (altodo--date-regex-info))
              (regex (if (eq kind 'due)
                         (concat "\\(?:^\\| \\)-> " (nth 0 regex-info)
                                 "\\(?: \\|$\\)")
                       (concat "\\(?:^\\| \\)" (nth 0 regex-info)
                               " ->\\(?: \\|$\\)"))))
-        (when (re-search-forward regex (line-end-position) t)
+        (when (string-match regex line)
           (format "%s-%s-%s"
-                  (match-string (nth 2 regex-info))
-                  (match-string (nth 3 regex-info))
-                  (match-string (nth 4 regex-info))))))))
+                  (match-string (nth 2 regex-info) line)
+                  (match-string (nth 3 regex-info) line)
+                  (match-string (nth 4 regex-info) line)))))))
 
 
 (defun altodo--line-due-date-value ()
@@ -2867,8 +3100,12 @@ error if CONDITION-STR is not a condition or has a date that does not exist."
         (unless (and (altodo--parse-date start-str) (altodo--parse-date end-str))
           (error "Invalid date format in 'between' condition (expected format: %s)"
                  expected))
-        (list 'between (altodo--normalize-date-string start-str)
-              (altodo--normalize-date-string end-str))))
+        (let ((norm-start (altodo--normalize-date-string start-str))
+              (norm-end (altodo--normalize-date-string end-str)))
+          (when (string> norm-start norm-end)
+            (error "Invalid 'between' date range: %s is after %s"
+                   norm-start norm-end))
+          (list 'between norm-start norm-end))))
      ((string-match "^\\(within\\|past\\):\\([0-9]+\\)$" condition-str)
       (list (intern (match-string 1 condition-str))
             (string-to-number (match-string 2 condition-str))))
@@ -2927,6 +3164,42 @@ Signals error on invalid date format."
    condition-str
    '("passed" "today" "tomorrow" "not-yet" "this-week" "this-month")
    "start"))
+
+
+;; ========================================
+;; Done date filter (done-date)
+;; ========================================
+
+(defconst altodo--done-date-specific-conditions
+  (list (cons 'passed (lambda (days-diff) (< days-diff 0)))
+        (cons 'tomorrow (lambda (days-diff) (= days-diff 1))))
+  "Alist of (CONDITION . PREDICATE) specific to `done-date'.")
+
+(defun altodo--line-done-date-value ()
+  "Return the resolved local calendar date of `#done' on current line, or nil.
+Returned as \"YYYY-MM-DD\" for task lines and `///' comment lines only."
+  (when (altodo--filter-date-line-p)
+    (let* ((value (altodo--line-done-tag-value))
+           (time (and value (altodo--done-tag-time value))))
+      (when time
+        (format-time-string "%Y-%m-%d" time)))))
+
+(defun altodo--done-date-matches-p (condition)
+  "Check if current line\\='s `#done' date matches CONDITION.
+Returns t if matches, nil otherwise."
+  (let ((done-date (altodo--line-done-date-value)))
+    (and done-date
+         (altodo--date-matches-condition-p
+          done-date condition altodo--done-date-specific-conditions))))
+
+(defun altodo--parse-done-date-condition (condition-str)
+  "Parse done date condition string CONDITION-STR.
+Returns parsed condition (symbol, string, or list).
+Signals error on invalid date format."
+  (altodo--parse-date-condition
+   condition-str
+   '("passed" "today" "tomorrow" "this-week" "this-month")
+   "done"))
 
 
 (defun altodo--line-text-contains-p (text)
@@ -3176,19 +3449,203 @@ Limitations:
             (setq i len))))))
     (nreverse result)))
 
+(defconst altodo--dsl-expr-max-depth 64
+  "Maximum nesting depth allowed for parenthesized DSL expressions.")
+
+(defconst altodo--dsl-space-arg-types
+  '("text" "regexp" "heading" "tag-value"
+    "parent-task-regexp" "root-task-regexp" "multiline-comment-contains")
+  "DSL argument types whose unquoted argument may contain spaces.")
+
+(defun altodo--expr-quoted-has-op-after-p (str start)
+  "Return non-nil if quoted arg at START in STR is followed by an expr token."
+  (let ((len (length str))
+        (i (1+ start))
+        (closed nil))
+    (while (and (< i len) (not closed))
+      (let ((ch (aref str i)))
+        (cond
+         ((= ch ?\\) (setq i (+ i 2)))
+         ((= ch ?\") (setq closed (1+ i)))
+         (t (setq i (1+ i))))))
+    (and closed
+         (let ((rest (string-trim-left (substring str closed))))
+           (and (not (string-empty-p rest))
+                (or (string-prefix-p ")" rest)
+                    (string-match-p "\\`\\(?:and\\|or\\)\\(?:[ \t(]\\|\\'\\)" rest)))))))
+
+(defun altodo--expr-pattern-p (pattern)
+  "Return non-nil if PATTERN should be parsed as a parenthesized expression."
+  (let ((trimmed (string-trim pattern))
+        (case-fold-search nil))
+    (cond
+     ((string-empty-p trimmed) nil)
+     ((altodo--logic-operator-p trimmed) nil)
+     ((or (string-prefix-p "(" trimmed)
+          (string-match-p "\\`not[ \t(]" trimmed))
+      t)
+     ((string-match "\\`\\([^:]+\\):" trimmed)
+      (let ((type (match-string 1 trimmed))
+            (arg-start (match-end 0)))
+        (if (member type altodo--dsl-space-arg-types)
+            (and (< arg-start (length trimmed))
+                 (= (aref trimmed arg-start) ?\")
+                 (altodo--expr-quoted-has-op-after-p trimmed arg-start))
+          (or (string-match-p "[()]" trimmed)
+              (string-match-p "[ \t]+\\(?:and\\|or\\)[ \t(]" trimmed)))))
+     (t
+      (or (string-match-p "[()]" trimmed)
+          (string-match-p "[ \t]+\\(?:and\\|or\\)[ \t(]" trimmed))))))
+
+(defun altodo--tokenize-expr (str)
+  "Tokenize parenthesized DSL expression STR into a list of tokens.
+Tokens are symbols `lparen', `rparen', `and', `or', `not', or cons cells
+`(atom . PATTERN-STRING)'."
+  (let ((len (length str))
+        (i 0)
+        (tokens nil))
+    (while (< i len)
+      (let ((ch (aref str i)))
+        (cond
+         ((memq ch '(?\s ?\t ?\n ?\r))
+          (setq i (1+ i)))
+         ((= ch ?\()
+          (push 'lparen tokens)
+          (setq i (1+ i)))
+         ((= ch ?\))
+          (push 'rparen tokens)
+          (setq i (1+ i)))
+         (t
+          (let ((chars nil)
+                (has-quote nil))
+            (while (and (< i len)
+                        (not (memq (aref str i) '(?\s ?\t ?\n ?\r ?\( ?\)))))
+              (let ((c (aref str i)))
+                (if (= c ?\")
+                    (progn
+                      (setq has-quote t
+                            i (1+ i))
+                      (let ((closed nil))
+                        (while (and (< i len) (not closed))
+                          (let ((qc (aref str i)))
+                            (cond
+                             ((= qc ?\\)
+                              (setq i (1+ i))
+                              (unless (< i len)
+                                (error "Unterminated escape in DSL expression: %s" str))
+                              (push (aref str i) chars)
+                              (setq i (1+ i)))
+                             ((= qc ?\")
+                              (setq closed t
+                                    i (1+ i)))
+                             (t
+                              (push qc chars)
+                              (setq i (1+ i))))))
+                        (unless closed
+                          (error "Unterminated quoted string in DSL expression: %s" str))))
+                  (push c chars)
+                  (setq i (1+ i)))))
+            (let ((word (apply #'string (nreverse chars))))
+              (cond
+               ((and (not has-quote) (string= word "and")) (push 'and tokens))
+               ((and (not has-quote) (string= word "or")) (push 'or tokens))
+               ((and (not has-quote) (string= word "not")) (push 'not tokens))
+               (t (push (cons 'atom word) tokens)))))))))
+    (nreverse tokens)))
+
+(defun altodo--normalize-single-pattern (pattern)
+  "Normalize a single (non-logic) DSL PATTERN into canonical form."
+  (cond
+   ((altodo--simple-pattern-p pattern)
+    (list 'simple pattern))
+   ((string-match "^\\([^:]+\\):\\(.+\\)$" pattern)
+    (list 'arg (match-string 1 pattern) (match-string 2 pattern)))
+   (t (error "Invalid pattern: %s" pattern))))
+
+(defun altodo--parse-expr-or (state depth)
+  "Parse an OR expression from parser STATE at nesting DEPTH."
+  (let ((left (altodo--parse-expr-and state depth))
+        (items nil))
+    (while (eq (car (car state)) 'or)
+      (setcar state (cdr (car state)))
+      (push (altodo--parse-expr-and state depth) items))
+    (if items
+        (list 'logic 'or (cons left (nreverse items)))
+      left)))
+
+(defun altodo--parse-expr-and (state depth)
+  "Parse an AND expression from parser STATE at nesting DEPTH."
+  (let ((left (altodo--parse-expr-not state depth))
+        (items nil))
+    (while (eq (car (car state)) 'and)
+      (setcar state (cdr (car state)))
+      (push (altodo--parse-expr-not state depth) items))
+    (if items
+        (list 'logic 'and (cons left (nreverse items)))
+      left)))
+
+(defun altodo--parse-expr-not (state depth)
+  "Parse a NOT expression from parser STATE at nesting DEPTH."
+  (if (eq (car (car state)) 'not)
+      (progn
+        (when (>= depth altodo--dsl-expr-max-depth)
+          (error "DSL expression exceeds maximum nesting depth (%d)"
+                 altodo--dsl-expr-max-depth))
+        (setcar state (cdr (car state)))
+        (list 'logic 'not (list (altodo--parse-expr-not state (1+ depth)))))
+    (altodo--parse-expr-primary state depth)))
+
+(defun altodo--parse-expr-primary (state depth)
+  "Parse a primary expression from parser STATE at nesting DEPTH."
+  (let ((tok (car (car state))))
+    (cond
+     ((null tok)
+      (error "Unexpected end of DSL expression"))
+     ((eq tok 'lparen)
+      (when (>= depth altodo--dsl-expr-max-depth)
+        (error "DSL expression exceeds maximum nesting depth (%d)"
+               altodo--dsl-expr-max-depth))
+      (setcar state (cdr (car state)))
+      (let ((inner (altodo--parse-expr-or state (1+ depth))))
+        (unless (eq (car (car state)) 'rparen)
+          (error "Missing closing parenthesis in DSL expression"))
+        (setcar state (cdr (car state)))
+        inner))
+     ((and (consp tok) (eq (car tok) 'atom))
+      (setcar state (cdr (car state)))
+      (let ((raw (cdr tok)))
+        (if (altodo--logic-operator-p raw)
+            (altodo--normalize-pattern raw)
+          (altodo--normalize-single-pattern raw))))
+     (t
+      (error "Unexpected token in DSL expression: %S" tok)))))
+
+(defun altodo--parse-expr-pattern (pattern)
+  "Parse parenthesized DSL expression PATTERN into a normalized AST."
+  (let* ((tokens (altodo--tokenize-expr pattern))
+         (state (list tokens)))
+    (unless tokens
+      (error "Empty DSL expression"))
+    (let ((ast (altodo--parse-expr-or state 0)))
+      (when (car state)
+        (error "Unexpected trailing token in DSL expression: %S"
+               (car (car state))))
+      ast)))
+
 (defun altodo--normalize-pattern (pattern)
   "Normalize PATTERN string into a canonical form.
 
 Returns a list:
   (simple \"pattern\") - simple pattern
   (arg \"type\" \"arg\") - argument pattern
-  (logic op (\"p1\" \"p2\" ...)) - logic pattern"
+  (logic op (\"p1\" \"p2\" ...)) - legacy logic pattern
+  (logic op (ast1 ast2 ...)) - parenthesized logic expression AST"
   (cond
    ;; Simple pattern
    ((altodo--simple-pattern-p pattern)
     (list 'simple pattern))
 
-   ;; Logic pattern: op:p1,p2,...
+   ;; Legacy logic pattern: op:p1,p2,...
    ((altodo--logic-operator-p pattern)
     (unless (string-match (concat "^" altodo--dsl-logic-operators-regex
                                   "\\(.+\\)$")
@@ -3199,7 +3656,13 @@ Returns a list:
       (let ((operands (mapcar #'string-trim (altodo--split-logic-args args))))
         (when (or (member "" operands) (string-suffix-p "," args))
           (error "The logic operator has an empty operand: %s" pattern))
+        (when (and (string= op "not") (> (length operands) 1))
+          (error "The 'not' operator accepts only one operand: %s" pattern))
         (list 'logic (intern op) operands))))
+
+   ;; Parenthesized logical expression
+   ((altodo--expr-pattern-p pattern)
+    (altodo--parse-expr-pattern pattern))
 
    ;; Pattern with an argument: type:arg
    ((string-match "^\\([^:]+\\):\\(.+\\)$" pattern)
@@ -3218,11 +3681,16 @@ Returns t if valid, nil otherwise."
      (altodo--simple-pattern-p p))
 
     (`(arg ,type ,_)
-     (member type altodo--dsl-arg-types))
+     (and (member type altodo--dsl-arg-types) t))
 
     (`(logic ,op ,args)
      (and (member op '(and or not))
-          (consp args)))
+          (consp args)
+          (or (not (eq op 'not)) (= (length args) 1))
+          (cl-every (lambda (item)
+                      (or (stringp item)
+                          (altodo--validate-pattern item)))
+                    args)))
 
     (_ nil)))
 
@@ -3304,6 +3772,7 @@ Returns a lambda function that returns t/nil."
      (pcase type
        ("tag" (lambda () (altodo--line-has-tag-p arg)))
        ("person" (lambda () (altodo--line-has-person-p arg)))
+       ("priority" (altodo--parse-priority-condition arg))
        ("text" (lambda () (altodo--line-text-contains-p arg)))
        ("regexp" (altodo--check-regexp arg type)
         (lambda () (altodo--line-contains-regexp-p arg)))
@@ -3325,6 +3794,8 @@ Returns a lambda function that returns t/nil."
                      (lambda () (altodo--due-date-matches-p condition))))
        ("start-date" (let ((condition (altodo--parse-start-date-condition arg)))
                        (lambda () (altodo--start-date-matches-p condition))))
+       ("done-date" (let ((condition (altodo--parse-done-date-condition arg)))
+                      (lambda () (altodo--done-date-matches-p condition))))
        ("tag-value" (altodo--parse-tag-value-condition arg))
        ("state-any" (altodo--compile-any-of-simple-patterns
                      (altodo--split-multi-arg arg)
@@ -3348,7 +3819,15 @@ Returns a lambda function that returns t/nil."
 
     ;; Logic pattern
     (`(logic ,op ,args)
-     (let ((preds (mapcar #'altodo--compile-simple-pattern args)))
+     (let ((preds
+            (mapcar (lambda (arg)
+                      (if (stringp arg)
+                          (let ((sub (altodo--normalize-pattern arg)))
+                            (unless (altodo--validate-pattern sub)
+                              (error "Invalid pattern structure: %S" sub))
+                            (altodo--compile-normalized-pattern sub))
+                        (altodo--compile-normalized-pattern arg)))
+                    args)))
        (pcase op
          ('and (lambda ()
                  (catch 'found
@@ -3360,8 +3839,11 @@ Returns a lambda function that returns t/nil."
                   (dolist (pred preds nil)
                     (when (funcall pred)
                       (throw 'found t))))))
-         ('not (let ((pred (car preds)))
-                 (lambda () (not (funcall pred)))))
+         ('not (progn
+                 (when (/= (length preds) 1)
+                   (error "The 'not' operator accepts only one operand"))
+                 (let ((pred (car preds)))
+                   (lambda () (not (funcall pred))))))
          (_ (error "Unknown logic operator: %s" op)))))
 
     (_ (error "Invalid normalized pattern: %s" normalized))))
@@ -3895,19 +4377,75 @@ Returns t if condition is true, nil otherwise."
   "Check if current line is a done [x] or cancelled [~] task."
   (save-excursion
     (beginning-of-line)
-    (when (looking-at altodo-task-regex)
-      (let ((state (match-string 2)))
-        (or (string= state altodo-state-done)
-            (string= state altodo-state-cancelled))))))
+    (let ((case-fold-search nil))
+      (when (and (not (altodo--in-fenced-code-block-p))
+                 (looking-at altodo-task-regex))
+        (let ((state (match-string 2)))
+          (or (string= state altodo-state-done)
+              (string= state altodo-state-cancelled)))))))
+
+(defun altodo--collect-heading-tree ()
+  "Return list of headings in buffer outside fenced code blocks.
+Each item is a vector: [LEVEL TEXT LINE-START CONTENT-START SECTION-END
+DIRECT-END PATH].  Setext headings are normalized to level 1 or 2.
+SECTION-END is the start of the next heading of the same or higher level;
+DIRECT-END is the start of the next heading of any level.  PATH is a list
+of (LEVEL . TEXT) from the outermost ancestor heading to this heading."
+  (let ((entries nil)
+        (stack nil)
+        (prev nil))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char (point-min))
+        (while (not (eobp))
+          (let ((level (altodo--heading-level)))
+            (when (and level (altodo--line-heading-p))
+              (let* ((line-start (line-beginning-position))
+                     (is-atx (looking-at "^#+[ \t]+\\(.+\\)$"))
+                     (text (string-trim
+                            (if is-atx
+                                (match-string-no-properties 1)
+                              (buffer-substring-no-properties
+                               line-start (line-end-position)))))
+                     (content-start (if is-atx
+                                        (line-beginning-position 2)
+                                      (line-beginning-position 3))))
+                (when prev
+                  (aset prev 5 line-start))
+                (while (and stack (<= level (aref (car stack) 0)))
+                  (aset (pop stack) 4 line-start))
+                (let* ((parent-path (and stack (aref (car stack) 6)))
+                       (path (append parent-path (list (cons level text))))
+                       (node (vector level text line-start content-start
+                                     (point-max) (point-max) path)))
+                  (push node entries)
+                  (push node stack)
+                  (setq prev node)))))
+          (forward-line 1))))
+    (nreverse entries)))
+
+(defun altodo--get-task-heading-path (&optional tree)
+  "Return heading hierarchy path for the current line as list of (LEVEL . TEXT).
+Uses precomputed TREE from `altodo--collect-heading-tree' when provided.
+Returns nil if the line is not under any heading."
+  (let ((pos (line-beginning-position))
+        (nodes (or tree (altodo--collect-heading-tree)))
+        (best nil))
+    (dolist (node nodes)
+      (when (and (<= (aref node 3) pos)
+                 (< pos (aref node 4)))
+        (setq best (aref node 6))))
+    best))
 
 (defun altodo--get-task-heading ()
-  "Get the heading for current task (search backward for # heading).
-Returns (heading-marks . heading-text) or nil if no heading found."
-  (save-excursion
-    (let ((heading nil))
-      (when (re-search-backward "^\\(#+\\)[ \t]+\\(.+\\)$" nil t)
-        (setq heading (cons (match-string 1) (match-string 2))))
-      heading)))
+  "Get the nearest heading for current task outside fenced code blocks.
+Supports ATX and Setext headings (normalized to ATX marks).
+Returns (HEADING-MARKS . HEADING-TEXT) or nil if no heading found."
+  (let ((path (altodo--get-task-heading-path)))
+    (when path
+      (let ((last (car (last path))))
+        (cons (make-string (car last) ?#) (cdr last))))))
 
 (defun altodo--extract-task-line ()
   "Extract current task line content."
@@ -3940,51 +4478,91 @@ Returns (task-line . comments-text) or (task-line . nil)."
         (setq comments (buffer-substring-no-properties (car region) (cdr region)))))
     (cons task-line comments)))
 
-(defun altodo--insert-done-entry (heading task-line comments)
-  "Insert TASK-LINE and COMMENTS under HEADING in the current buffer.
-HEADING is (LEVEL-MARKS . TEXT) or nil.  The entry goes to the end of the
-section of HEADING; a new section is created at the end of the buffer if
-the heading does not exist.  The current buffer must support
-`markdown-next-heading'."
-  (goto-char (point-min))
-  (let ((heading-found nil)
-        (insert-pos nil))
-    (when heading
-      (let ((heading-pattern (concat "^" (regexp-quote (car heading)) "[ \t]+"
-                                     (regexp-quote (string-trim (cdr heading)))
-                                     "[ \t]*$")))
-        (while (and (not heading-found) (not (eobp)))
-          (when (looking-at heading-pattern)
-            (setq heading-found t)
-            ;; Move to end of this section
-            (condition-case nil
-                (progn
-                  (markdown-next-heading)
-                  (setq insert-pos (point)))
-              (error
-               (goto-char (point-max))
-               (setq insert-pos (point)))))
-          (unless heading-found
-            (forward-line 1)))))
-    (if heading-found
-        ;; Insert at end of section
-        (progn
-          (goto-char insert-pos)
-          (unless (bolp) (insert "\n"))
-          (insert task-line "\n")
-          (when comments
-            (insert comments)
-            (unless (bolp) (insert "\n"))))
-      ;; Create new heading at end
+(defun altodo--normalize-heading-path (heading)
+  "Convert HEADING into a heading path list of (LEVEL . TEXT).
+HEADING may be nil, a single cons (MARKS . TEXT) where MARKS is a string
+such as \"##\", or an already normalized path list of (LEVEL . TEXT)."
+  (cond
+   ((null heading) nil)
+   ((and (consp heading) (stringp (car heading)))
+    (list (cons (length (car heading)) (string-trim (cdr heading)))))
+   (t heading)))
+
+(defun altodo--find-heading-prefix-match (tree path)
+  "Find the deepest node in TREE matching a prefix of PATH.
+Returns (MATCHED-LEN . NODE) where MATCHED-LEN is the number of path
+components matched (0 if none) and NODE is the matching heading vector or nil."
+  (let ((best-len 0)
+        (best-node nil)
+        (plen (length path)))
+    (dolist (node tree)
+      (let* ((npath (aref node 6))
+             (nlen (length npath)))
+        (when (and (<= nlen plen)
+                   (> nlen best-len)
+                   (equal npath (cl-subseq path 0 nlen)))
+          (setq best-len nlen
+                best-node node))))
+    (cons best-len best-node)))
+
+(defun altodo--insert-done-entry-at-path (heading-path task-line comments)
+  "Insert TASK-LINE and COMMENTS under HEADING-PATH in the current buffer.
+HEADING-PATH is a list of (LEVEL . TEXT) from top-level to leaf, or nil.
+Matches the longest existing prefix of HEADING-PATH in the buffer, creates
+only missing descendant headings, and appends the entry at the end of the
+leaf section."
+  (let* ((path (altodo--normalize-heading-path heading-path))
+         (tree (when path (altodo--collect-heading-tree)))
+         (match (when path (altodo--find-heading-prefix-match tree path)))
+         (matched-len (if match (car match) 0))
+         (matched-node (and match (cdr match)))
+         (plen (length path)))
+    (cond
+     ;; No heading: append to end of buffer.
+     ((null path)
       (goto-char (point-max))
-      (when heading
-        (unless (bolp) (insert "\n"))
-        (when (> (point) 1) (insert "\n"))
-        (insert (car heading) " " (cdr heading) "\n\n"))
+      (unless (bolp) (insert "\n"))
       (insert task-line "\n")
       (when comments
         (insert comments)
-        (unless (bolp) (insert "\n"))))))
+        (unless (bolp) (insert "\n"))))
+     ;; Full path matched: insert at end of the leaf heading's direct section.
+     ((= matched-len plen)
+      (goto-char (aref matched-node 5))
+      (unless (bolp) (insert "\n"))
+      (insert task-line "\n")
+      (when comments
+        (insert comments)
+        (unless (bolp) (insert "\n"))))
+     ;; Partial match: insert missing headings at end of matched ancestor section.
+     ((> matched-len 0)
+      (goto-char (aref matched-node 4))
+      (unless (bolp) (insert "\n"))
+      (when (> (point) (point-min)) (insert "\n"))
+      (dolist (seg (cl-subseq path matched-len))
+        (insert (make-string (car seg) ?#) " " (cdr seg) "\n\n"))
+      (insert task-line "\n")
+      (when comments
+        (insert comments)
+        (unless (bolp) (insert "\n"))))
+     ;; No prefix matched: create full hierarchy at end of buffer.
+     (t
+      (goto-char (point-max))
+      (unless (bolp) (insert "\n"))
+      (when (> (point) (point-min)) (insert "\n"))
+      (dolist (seg path)
+        (insert (make-string (car seg) ?#) " " (cdr seg) "\n\n"))
+      (insert task-line "\n")
+      (when comments
+        (insert comments)
+        (unless (bolp) (insert "\n")))))))
+
+(defun altodo--insert-done-entry (heading task-line comments)
+  "Insert TASK-LINE and COMMENTS under HEADING in the current buffer.
+HEADING is (LEVEL-MARKS . TEXT), a path list of (LEVEL . TEXT), or nil.
+The entry goes to the end of the section of HEADING; missing headings are
+created as needed."
+  (altodo--insert-done-entry-at-path heading task-line comments))
 
 (defun altodo--write-file-atomically (file)
   "Write the current buffer to FILE through a temporary file.
@@ -4003,28 +4581,40 @@ rename, so a failed write leaves FILE as it was."
       (when temp-file
         (ignore-errors (delete-file temp-file))))))
 
+(defun altodo--append-entries-to-done-file (done-file entries)
+  "Append ENTRIES to DONE-FILE in a single write operation.
+Each item of ENTRIES is (HEADING-PATH TASK-LINE COMMENTS).
+If a buffer visits DONE-FILE, append to that buffer, and save it unless it
+had unsaved changes.  Otherwise rewrite the file atomically once."
+  (when entries
+    (let ((visiting (find-buffer-visiting done-file)))
+      (if visiting
+          (with-current-buffer visiting
+            (let ((was-modified (buffer-modified-p)))
+              (save-excursion
+                (save-restriction
+                  (widen)
+                  (dolist (entry entries)
+                    (altodo--insert-done-entry-at-path
+                     (nth 0 entry) (nth 1 entry) (nth 2 entry)))))
+              (if was-modified
+                  (message "altodo: appended to %s (unsaved changes, not saved)"
+                           (buffer-name))
+                (save-buffer))))
+        (with-temp-buffer
+          (when (file-exists-p done-file)
+            (insert-file-contents done-file))
+          (dolist (entry entries)
+            (altodo--insert-done-entry-at-path
+             (nth 0 entry) (nth 1 entry) (nth 2 entry)))
+          (altodo--write-file-atomically done-file))))))
+
 (defun altodo--append-to-done-file (done-file heading task-line comments)
   "Append task to DONE-FILE under HEADING with TASK-LINE and COMMENTS.
 If a buffer visits DONE-FILE, append to that buffer, and save it unless it
 had unsaved changes.  Otherwise rewrite the file atomically."
-  (let ((visiting (find-buffer-visiting done-file)))
-    (if visiting
-        (with-current-buffer visiting
-          (let ((was-modified (buffer-modified-p)))
-            (save-excursion
-              (save-restriction
-                (widen)
-                (altodo--insert-done-entry heading task-line comments)))
-            (if was-modified
-                (message "altodo: appended to %s (unsaved changes, not saved)"
-                         (buffer-name))
-              (save-buffer))))
-      (with-temp-buffer
-        (when (file-exists-p done-file)
-          (insert-file-contents done-file))
-        (markdown-mode)  ; Enable markdown-mode for helper functions
-        (altodo--insert-done-entry heading task-line comments)
-        (altodo--write-file-atomically done-file)))))
+  (altodo--append-entries-to-done-file
+   done-file (list (list heading task-line comments))))
 
 (defun altodo--delete-task-from-buffer ()
   "Delete current task and its multiline comments from buffer."
@@ -4071,23 +4661,51 @@ ignores this option."
 
 (defun altodo--line-done-tag-value ()
   "Return the value of the `#done' tag on the current line, or nil.
-The quotes of a double-quoted value are removed."
+Inline code spans are excluded and trailing whitespace or end of line is
+required.  The quotes of a double-quoted value are removed."
   (save-excursion
     (beginning-of-line)
-    (when (re-search-forward (concat "\\(?:^\\|[ \t]\\)#done:\\("
-                                     altodo--done-tag-value-regex "\\)")
-                             (line-end-position) t)
-      (string-trim (match-string-no-properties 1) "\"" "\""))))
+    (let* ((raw (buffer-substring-no-properties
+                 (line-beginning-position) (line-end-position)))
+           (line (altodo--mask-inline-code raw))
+           (re (concat "\\(?:^\\|[ \t]\\)#done:\\("
+                       altodo--done-tag-value-regex "\\)"))
+           (pos 0)
+           (found nil))
+      (while (and (not found) (string-match re line pos))
+        (let ((end (match-end 1)))
+          (if (altodo--string-tag-end-ok-p line end)
+              (setq found (string-trim (match-string 1 line) "\"" "\""))
+            (setq pos (1+ (match-beginning 0))))))
+      found)))
 
 (defun altodo--done-tag-time (value)
   "Return the time value of the `#done' tag VALUE, or nil if not a date.
-VALUE is an ISO 8601 date or time (the date part is used), a Unix time in
+VALUE is an ISO 8601 date or timestamp (timestamps with a UTC offset such
+as `Z' or `+HH:MM' are converted to the local time zone), a Unix time in
 seconds, or a date in `altodo-date-format'."
   (cond
-   ((string-match "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)" value)
-    (altodo--encode-date (string-to-number (match-string 1 value))
-                         (string-to-number (match-string 2 value))
-                         (string-to-number (match-string 3 value))))
+   ((string-match
+     "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)\\(?:[T ]\\([0-9]\\{2\\}:[0-9]\\{2\\}\\(?::[0-9]\\{2\\}\\)?\\(?:\\.[0-9]+\\)?\\)\\(Z\\|[+-][0-9]\\{2\\}:?[0-9]\\{2\\}\\)\\)?\\'"
+     value)
+    (let ((year (string-to-number (match-string 1 value)))
+          (month (string-to-number (match-string 2 value)))
+          (day (string-to-number (match-string 3 value)))
+          (tz (match-string 5 value)))
+      (when (altodo--valid-date-p year month day)
+        (if tz
+            (condition-case nil
+                (parse-iso8601-time-string value)
+              (error nil))
+          (altodo--encode-date year month day)))))
+   ((string-match
+     "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)[T ][0-9]\\{2\\}:[0-9]\\{2\\}"
+     value)
+    (let ((year (string-to-number (match-string 1 value)))
+          (month (string-to-number (match-string 2 value)))
+          (day (string-to-number (match-string 3 value))))
+      (when (altodo--valid-date-p year month day)
+        (altodo--encode-date year month day))))
    ((string-match-p "\\`[0-9]\\{9,\\}\\'" value)
     (seconds-to-time (string-to-number value)))
    (t (altodo--parse-date value))))
@@ -4120,27 +4738,34 @@ every task up to END must be old enough, otherwise only the task at point."
 (defun altodo--task-subtree-end ()
   "Return the end position of the subtree of the task at point.
 The subtree is the task line and the following lines that are indented
-deeper than it: subtasks, `///' lines and multi-line comments.  A blank line
-belongs to the subtree only if a task or `///' line that is indented deeper
-follows it.  The end is the beginning of the line after the subtree."
+deeper than it: subtasks, `///' lines and multi-line comments (including
+fenced code blocks inside multi-line comments).  A blank line outside a
+comment fence belongs to the subtree only if a task or `///' line that is
+indented deeper follows it.  The end is the beginning of the line after
+the subtree."
   (save-excursion
     (let ((indent (altodo--leading-spaces))
           (end (line-beginning-position 2))
           (inside t))
       (forward-line 1)
       (while (and inside (not (eobp)))
-        (if (looking-at "^$")
-            (progn
-              (while (and (not (eobp)) (looking-at "^$"))
-                (forward-line 1))
-              (unless (and (not (eobp))
-                           (> (altodo--leading-spaces) indent)
-                           (altodo--task-or-comment-line-p))
-                (setq inside nil)))
-          (if (<= (altodo--leading-spaces) indent)
-              (setq inside nil)
+        (let ((fstate (altodo--line-fence-state)))
+          (cond
+           ((and (integerp fstate) (> fstate indent))
             (setq end (line-beginning-position 2))
-            (forward-line 1))))
+            (forward-line 1))
+           ((looking-at "^$")
+            (while (and (not (eobp)) (looking-at "^$"))
+              (forward-line 1))
+            (unless (and (not (eobp))
+                         (> (altodo--leading-spaces) indent)
+                         (altodo--task-or-comment-line-p))
+              (setq inside nil)))
+           ((<= (altodo--leading-spaces) indent)
+            (setq inside nil))
+           (t
+            (setq end (line-beginning-position 2))
+            (forward-line 1)))))
       end)))
 
 (defun altodo--subtree-completed-p (end)
@@ -4188,6 +4813,27 @@ follows it.  The end is the beginning of the line after the subtree."
         (mapconcat (lambda (line) (replace-regexp-in-string pattern "" line))
                    (split-string text "\n") "\n")))))
 
+(defun altodo--extract-move-entry (unit heading-tree)
+  "Extract the movable task entry at point in UNIT using HEADING-TREE.
+Returns (HEADING-PATH TASK-LINE COMMENTS START END COUNT)."
+  (let ((heading-path (altodo--get-task-heading-path heading-tree)))
+    (if (eq unit 'subtree)
+        (let* ((start (line-beginning-position))
+               (end (altodo--task-subtree-end))
+               (indent (altodo--leading-spaces))
+               (count (altodo--count-tasks end))
+               (text (altodo--indented-subtree-text start end indent))
+               (newline (string-search "\n" text))
+               (task-line (substring text 0 newline))
+               (rest (and newline (substring text (1+ newline))))
+               (comments (and rest (not (string-empty-p rest)) rest)))
+          (list heading-path task-line comments start end count))
+      (let* ((start (line-beginning-position))
+             (region (altodo--get-multiline-comment-region))
+             (end (if region (cdr region) (line-beginning-position 2)))
+             (task-data (altodo--extract-task-with-comments)))
+        (list heading-path (car task-data) (cdr task-data) start end 1)))))
+
 (defun altodo--move-task-to-done-file (unit)
   "Move the task at point to the done file in UNIT, `subtree' or `line'.
 Signal a `user-error' if the task is not done or cancelled, if UNIT is
@@ -4197,31 +4843,24 @@ Return the number of tasks moved."
     (user-error "Buffer is not visiting a file"))
   (unless (altodo--is-done-or-cancelled-task)
     (user-error "Current line is not a done or cancelled task"))
-  (let ((done-file (altodo--get-done-file-path))
-        (heading (altodo--get-task-heading)))
+  (let ((done-file (altodo--get-done-file-path)))
     (altodo--check-can-move-tasks done-file)
-    (if (eq unit 'subtree)
-        (let* ((start (line-beginning-position))
-               (end (altodo--task-subtree-end))
-               (indent (altodo--leading-spaces)))
-          (unless (altodo--subtree-completed-p end)
-            (user-error "Cannot move: the task has subtasks that are not done"))
-          (let* ((count (altodo--count-tasks end))
-                 (text (altodo--indented-subtree-text start end indent))
-                 (newline (string-search "\n" text))
-                 (task-line (substring text 0 newline))
-                 (rest (and newline (substring text (1+ newline))))
-                 (comments (and rest (not (string-empty-p rest)) rest)))
-            (altodo--append-to-done-file done-file heading task-line comments)
-            (delete-region start end)
-            (message "Moved %d task(s) to %s" count done-file)
-            count))
-      (let* ((task-data (altodo--extract-task-with-comments)))
-        (altodo--append-to-done-file done-file heading
-                                     (car task-data) (cdr task-data))
-        (altodo--delete-task-from-buffer)
-        (message "Moved task to %s" done-file)
-        1))))
+    (when (eq unit 'subtree)
+      (unless (altodo--subtree-completed-p (altodo--task-subtree-end))
+        (user-error "Cannot move: the task has subtasks that are not done")))
+    (let* ((entry (altodo--extract-move-entry unit nil))
+           (heading-path (nth 0 entry))
+           (task-line (nth 1 entry))
+           (comments (nth 2 entry))
+           (start (nth 3 entry))
+           (end (nth 4 entry))
+           (count (nth 5 entry)))
+      (altodo--append-to-done-file done-file heading-path task-line comments)
+      (delete-region start end)
+      (if (eq unit 'subtree)
+          (message "Moved %d task(s) to %s" count done-file)
+        (message "Moved task to %s" done-file))
+      count)))
 
 (defun altodo-move-done-tasks-at-point ()
   "Move the done or cancelled task at point to the done file.
@@ -4251,21 +4890,35 @@ subtasks are all done or cancelled.  If `altodo-move-after-days' is set, the
 
 (defun altodo-move-all-done-tasks (&optional auto-save)
   "Move all done/cancelled tasks in buffer to done file.
-The unit is set by `altodo-move-unit'.
+The unit is set by `altodo-move-unit'.  All movable entries are collected
+first and written to the done file in a single atomic operation.
 If AUTO-SAVE is non-nil, save buffer after moving tasks."
   (interactive)
   (unless (buffer-file-name)
     (user-error "Buffer is not visiting a file"))
-  
-  (let ((count 0)
-        (original-pos (point)))
+  (let* ((done-file (altodo--get-done-file-path))
+         (heading-tree (altodo--collect-heading-tree))
+         (collected nil)
+         (count 0)
+         (original-pos (point)))
     (goto-char (point-min))
     (while (not (eobp))
       (if (and (altodo--is-done-or-cancelled-task)
                (altodo--movable-in-batch-p))
-          (setq count (+ count (altodo--move-task-to-done-file
-                                altodo-move-unit)))
+          (let ((entry (altodo--extract-move-entry altodo-move-unit heading-tree)))
+            (push entry collected)
+            (setq count (+ count (nth 5 entry)))
+            (goto-char (nth 4 entry)))
         (forward-line 1)))
+    (when collected
+      (altodo--check-can-move-tasks done-file)
+      (let ((ordered (nreverse collected)))
+        (altodo--append-entries-to-done-file
+         done-file
+         (mapcar (lambda (e) (list (nth 0 e) (nth 1 e) (nth 2 e))) ordered))
+        ;; Delete from bottom to top so earlier positions remain valid.
+        (dolist (e (reverse ordered))
+          (delete-region (nth 3 e) (nth 4 e)))))
     (when (and auto-save (buffer-modified-p))
       (save-buffer))
     (goto-char (min original-pos (point-max)))
@@ -5725,30 +6378,44 @@ The @ must be at the beginning or after a space.")
 TAG-MODE: \"all\" (both), \"name-only\" (names only), \"with-value\" (value
 tags only).
 Returns list of tag strings (without #).
-Uses `altodo-tag-with-value-regex' and `altodo-tag-without-value-regex'."
-  (let ((tags nil)
-        (with-value-names nil))
-    (save-excursion
-      (beginning-of-line)
-      ;; Extract the tags with a value
-      (while (re-search-forward altodo-tag-with-value-regex (line-end-position) t)
-        (let ((name (substring (substring-no-properties (match-string 1)) 1))
-              (value (substring-no-properties (match-string 2))))
-          (when (and (string-prefix-p "\"" value) (string-suffix-p "\"" value))
-            (setq value (substring value 1 -1)))
-          (push name with-value-names)
-          (cond
-           ((equal tag-mode "name-only")
-            (push name tags))
-           ((member tag-mode '("all" "with-value"))
-            (push (concat name ":" value) tags)))))
-      ;; Extract the tags without a value (not in with-value mode)
-      (unless (equal tag-mode "with-value")
-        (beginning-of-line)
-        (while (re-search-forward altodo-tag-without-value-regex (line-end-position) t)
-          (let ((name (substring (substring-no-properties (match-string 1)) 1)))
-            (unless (member name with-value-names)
-              (push name tags))))))
+Excludes inline code spans and requires trailing whitespace or end of line."
+  (let* ((raw (buffer-substring-no-properties
+               (line-beginning-position) (line-end-position)))
+         (line (altodo--mask-inline-code raw))
+         (tags nil)
+         (with-value-names nil)
+         (pos 0))
+    ;; Extract the tags with a value
+    (while (string-match altodo-tag-with-value-regex line pos)
+      (let* ((mstart (match-beginning 0))
+             (mend (match-end 2))
+             (name (substring (match-string 1 line) 1))
+             (value (match-string 2 line)))
+        (if (altodo--string-tag-end-ok-p line mend)
+            (progn
+              (when (and (string-prefix-p "\"" value) (string-suffix-p "\"" value))
+                (setq value (substring value 1 -1)))
+              (push name with-value-names)
+              (cond
+               ((equal tag-mode "name-only")
+                (push name tags))
+               ((member tag-mode '("all" "with-value"))
+                (push (concat name ":" value) tags)))
+              (setq pos mend))
+          (setq pos (1+ mstart)))))
+    ;; Extract the tags without a value (not in with-value mode)
+    (unless (equal tag-mode "with-value")
+      (setq pos 0)
+      (while (string-match altodo-tag-without-value-regex line pos)
+        (let* ((mstart (match-beginning 0))
+               (mend (match-end 1))
+               (name (substring (match-string 1 line) 1)))
+          (if (altodo--string-tag-end-ok-p line mend)
+              (progn
+                (unless (member name with-value-names)
+                  (push name tags))
+                (setq pos mend))
+            (setq pos (1+ mstart))))))
     (nreverse tags)))
 
 (defun altodo--line-extract-all-persons ()

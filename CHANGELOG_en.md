@@ -7,6 +7,12 @@ This file follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 
 ### Changes that affect compatibility
 
+- Tightened task and single-line comment line detection to match the format specification: task lines require space-only indentation, lowercase 5 state marks (`[ ]`, `[@]`, `[w]`, `[x]`, `[~]`), and a trailing space or end of line (`[]`, `[ ]foo`, `[X]`, `[x](url)` and tab indentation are no longer task lines); single-line comment lines require space-only indentation
+- Required trailing whitespace or end of line for tags in both highlighting and filtering (`#work,` and `#k:"a b"xyz` no longer match), and excluded inline code spans (backticks) from tag, person, date, and `#done` filter extraction
+- Unified date filters (`due-date:`, `start-date:`, `done-date:`) to target task lines and `///` comment lines only (dates in headings are for highlighting only)
+- Made multi-operand legacy `not:` (e.g. `not:open,done`) and reversed `between:START:END` (`START > END`) compile-time errors
+- Converted offset ISO 8601 `#done` timestamps (`Z` or `±HH:MM`) to local calendar dates before day comparison (eliminating the up-to-1-day UTC offset discrepancy)
+- Updated done-task moving to ignore `#` lines inside fenced code blocks, normalize Setext headings to ATX, and preserve full parent heading hierarchy paths in the done file
 - `tag:`, `has-any-tag:`, `has-all-tags:` and `tag-value:` of the DSL use the same definition of a tag as the highlighting and the lists of dynamic filters. `#` comes at the beginning of the line or after a space, and the name is letters, digits, `_` and `-`. `tag:java` no longer matches `#java-x`, `x#java`, `(#java)` or `#java` in a URL
 - `person:` and `has-any-person:` of the DSL match the whole name, which goes up to the next space. `person:bob` no longer matches `@bob,`, `@bob.` or `@bob.smith` (it still matches `@Bob`)
 - The persons and the tags of dynamic filters are merged ignoring the case, in the spelling of the first use. `:sort-by "alpha"` also ignores the case
@@ -54,6 +60,10 @@ This file follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 
 ### Added
 
+- DSL extensions: priority level filter `priority:SPEC` (`1`-`3`, `>=2`, etc.), completion date filter `done-date:CONDITION`, and parenthesized logical expressions (e.g. `(open or progress) and text:"a, b"`, precedence `not` > `and` > `or`, max nesting depth 64, fully backward-compatible with legacy `and:`/`or:`/`not:` syntax)
+- Multi-line comment fenced code block continuation: fenced code blocks (`` ``` `` / `~~~`) started at the comment indentation continue across deeper-indented lines, empty lines, and lines starting with state marks until the matching closing fence, with altodo syntax disabled inside
+- Batch move optimization: `altodo-move-all-done-tasks` now collects all movable entries and performs a single atomic write to the done file
+- Mutation testing runner script (`scripts/mutate-elisp.py`)
 - Investigation commands (`altodo-debug.el`): diagnose a line (`altodo-debug-describe-line`), diagnose a DSL pattern (`altodo-debug-explain-pattern`), trace a function (`altodo-debug-trace`), measure the performance (`altodo-debug-profile`) and the information for a bug report (`altodo-debug-report`). `scripts/debug-line.sh` and `scripts/debug-pattern.sh` run them in batch mode. See `doc/debug_en.md`
 - `altodo-filter-by-pattern` shows only the lines that match a DSL pattern. `altodo-filter-show-*` use the DSL (`altodo-filter-show-overdue` no longer depends on `altodo-date-format`)
 - `altodo-sidebar-focus-after-activation` works: when non-nil, the source window is selected after a filter is chosen in the sidebar

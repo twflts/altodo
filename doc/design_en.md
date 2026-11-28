@@ -70,10 +70,10 @@ altodo.el functions as a custom extension of __Emacs Markdown Mode__ https://git
 
 The implementation defines the following constants.
 
-- `altodo-task-regex`: a task line. The value is `^\([ ]*\)\[\([x@w~ ]?\)\]\(.*\)$`. Group 1 is the indentation at the beginning of the line, group 2 is the state character, and group 3 is the string after the state mark
-- `altodo-comment-regex`: a single-line comment line. The value is `^\([ \t]*\)/// \(.*\)$`
-- `altodo-tag-with-value-regex`: a tag with a value. The value is `\(?:^\|[ \t]\)\(#[a-zA-Z0-9_-]+\):\("[^"]*"\|[^[:space:]]+\)`. The value can be enclosed in double quotes
-- `altodo-tag-without-value-regex`: a tag without a value. The value is `\(?:^\|[ \t]\)\(#[a-zA-Z0-9_-]+\)\b`
+- `altodo-task-regex`: a task line. The value is `^\([ ]*\)\[\([x@w~ ]\)\]\( .*\|\)$` (lowercase states only, space indentation only, followed by one space or end of line). Group 1 is the indentation at the beginning of the line, group 2 is the state character, and group 3 is the string after the state mark
+- `altodo-comment-regex`: a single-line comment line. The value is `^\([ ]*\)/// \(.*\)$`
+- `altodo-tag-with-value-regex`: a tag with a value. The value is `\(?:^\|[ \t]\)\(#[a-zA-Z0-9_-]+\):\("[^"]*"\|[^[:space:]]+\)` with a following whitespace or end-of-line boundary check. The value can be enclosed in double quotes
+- `altodo-tag-without-value-regex`: a tag without a value. The value is `\(?:^\|[ \t]\)\(#[a-zA-Z0-9_-]+\)` with a following whitespace or end-of-line boundary check
 - `altodo-special-tag-regex`: special tags. Generated from `altodo-special-tag-names`
 
 The date regular expression is not a constant. `altodo--date-regex-info` generates it at run time from `altodo-date-format` (the default `nil` means `YYYY-MM-DD`).
@@ -87,7 +87,7 @@ The date regular expression is not a constant. `altodo--date-regex-info` generat
 ### 3.2 Customizable Variables
 
 | Variable                                       | Default        | Description                                               |
-| ---------------------------------------------- | -------------- | --------------------------------------------------------- |
+|------------------------------------------------|----------------|-----------------------------------------------------------|
 | `altodo-indent-size`                           | `4`            | Indentation size                                          |
 | `altodo-enable-markdown-in-multiline-comments` | `t`            | Enable Markdown formatting in multi-line comments         |
 | `altodo-auto-save`                             | `nil`          | Save the file automatically when a task state changes     |
@@ -117,7 +117,7 @@ The main faces are listed. All faces (including date states, `@person`, the side
 #### Task State Faces
 
 | Face                         | Description           |
-| ---------------------------- | --------------------- |
+|------------------------------|-----------------------|
 | `altodo-task-open-face`      | For open tasks        |
 | `altodo-task-done-face`      | For done tasks        |
 | `altodo--task-progress-face` | For in-progress tasks |
@@ -128,7 +128,7 @@ The main faces are listed. All faces (including date states, `@person`, the side
 #### Task Text Faces
 
 | Face                              | Description                             |
-| --------------------------------- | --------------------------------------- |
+|-----------------------------------|-----------------------------------------|
 | `altodo-task-open-text-face`      | For open task text (light green)        |
 | `altodo-task-done-text-face`      | For done task text (strikethrough)      |
 | `altodo--task-progress-text-face` | For in-progress task text (magenta)     |
@@ -139,7 +139,7 @@ The main faces are listed. All faces (including date states, `@person`, the side
 #### Comment Faces
 
 | Face                            | Description                    |
-| ------------------------------- | ------------------------------ |
+|---------------------------------|--------------------------------|
 | `altodo-comment-face`           | For single-line comments (red) |
 | `altodo-multiline-comment-face` | For multi-line comments (gray) |
 
@@ -147,7 +147,7 @@ The main faces are listed. All faces (including date states, `@person`, the side
 #### Flag Faces
 
 | Face                         | Description                    |
-| ---------------------------- | ------------------------------ |
+|------------------------------|--------------------------------|
 | `altodo-flag-star-face`      | For star flag (gold bold)      |
 | `altodo-flag-priority1-face` | For priority 1 flag (red)      |
 | `altodo-flag-priority2-face` | For priority 2 flag (red bold) |
@@ -157,7 +157,7 @@ The main faces are listed. All faces (including date states, `@person`, the side
 #### Tag and Date Faces
 
 | Face                      | Description                       |
-| ------------------------- | --------------------------------- |
+|---------------------------|-----------------------------------|
 | `altodo-tag-face`         | For general tags (purple)         |
 | `altodo-tag-value-face`   | For tag values (dark purple bold) |
 | `altodo-special-tag-face` | For special tags (magenta bold)   |
@@ -167,7 +167,7 @@ The main faces are listed. All faces (including date states, `@person`, the side
 #### Dependency Faces
 
 | Face                           | Description                      |
-| ------------------------------ | -------------------------------- |
+|--------------------------------|----------------------------------|
 | `altodo-dep-blocked-text-face` | For dependency blocked (red)     |
 | `altodo-dep-blocked-tag-face`  | For dependency blocked tag (red) |
 | `altodo-dep-ready-tag-face`    | For dependency ready tag (green) |
@@ -182,7 +182,7 @@ The keys fall into four groups by the kind of line where they are active. On any
 #### All Lines
 
 | Key           | Function                 | Description                                            |
-| ------------- | ------------------------ | ------------------------------------------------------ |
+|---------------|--------------------------|--------------------------------------------------------|
 | `TAB`         | `altodo-indent-line`     | Indent/outdent a subtask (depends on the kind of line) |
 | `RET`         | `altodo-enter`           | Context-aware newline                                  |
 | `<backtab>`   | `outline-cycle`          | Cycle the outline                                      |
@@ -194,7 +194,7 @@ The keys fall into four groups by the kind of line where they are active. On any
 #### Task Lines
 
 | Key         | Function                          | Description                           |
-| ----------- | --------------------------------- | ------------------------------------- |
+|-------------|-----------------------------------|---------------------------------------|
 | `C-c C-x`   | `altodo-toggle-task-state`        | Toggle open ↔ done                   |
 | `C-c C-t o` | `altodo-set-task-open`            | Set to open                           |
 | `C-c C-t x` | `altodo-set-task-done`            | Set to done                           |
@@ -208,7 +208,7 @@ The keys fall into four groups by the kind of line where they are active. On any
 #### Task Lines and Single-line Comment Lines
 
 | Key                   | Function                            | Description                         |
-| --------------------- | ----------------------------------- | ----------------------------------- |
+|-----------------------|-------------------------------------|-------------------------------------|
 | `C-c C-a`             | `altodo-add-task`                   | Add a task                          |
 | `M-RET`               | `altodo-add-subtask`                | Add a subtask                       |
 | `C-c C-m`             | `altodo-start-multiline-comment`    | Start a multi-line comment          |
@@ -227,7 +227,7 @@ The keys fall into four groups by the kind of line where they are active. On any
 #### Task Lines, Single-line Comment Lines and Multi-line Comment Lines
 
 | Key                     | Function                                           | Description              |
-| ----------------------- | -------------------------------------------------- | ------------------------ |
+|-------------------------|----------------------------------------------------|--------------------------|
 | `M-<right>`, `M-<left>` | `altodo-indent-increase`, `altodo-indent-decrease` | Increase/decrease indent |
 
 On a task line or `///` line, `altodo-indent-increase` and `altodo-indent-decrease` move the multi-line comment of the line by the same width. Child tasks do not move.
@@ -280,7 +280,7 @@ Multiple variables can be specified in alist format:
 Only the following five variables are read from `.altodo-locals.el` (`altodo--get-locals-value`). Other variables in the file are not used.
 
 | Variable Name               | Description                                               |
-| --------------------------- | --------------------------------------------------------- |
+|-----------------------------|-----------------------------------------------------------|
 | `altodo-filter-patterns`    | Sidebar filter pattern list                               |
 | `altodo-sidebar-face-alist` | Sidebar face definitions                                  |
 | `altodo-sidebar-position`   | Sidebar position (`left`, `right`, `above`, `below`)      |
@@ -323,7 +323,7 @@ The following code in `.altodo-locals.el` runs according to `altodo-locals-code-
 - A `:command` that is not a command of this package (the name does not start with altodo-)
 
 | Value     | Behavior                                                                                    |
-| --------- | ------------------------------------------------------------------------------------------- |
+|-----------|---------------------------------------------------------------------------------------------|
 | `deny`    | Default. The code does not run                                                              |
 | `confirm` | Runs if the SHA-256 of the file is in `altodo-trusted-locals`. Otherwise asks when selected |
 | `allow`   | Always runs                                                                                 |
@@ -341,7 +341,7 @@ The following code in `.altodo-locals.el` runs according to `altodo-locals-code-
 5 task states:
 
 | State     | Mark  | Description                      |
-| --------- | ----- | -------------------------------- |
+|-----------|-------|----------------------------------|
 | Open      | `[ ]` | Task before execution            |
 | Progress  | `[@]` | Task currently in progress       |
 | Waiting   | `[w]` | Task on hold (waiting state)     |
@@ -400,10 +400,11 @@ The following code in `.altodo-locals.el` runs according to `altodo-locals-code-
 The details of the specification follow section 3.2.3 of `doc/altodo_spec_en.md`. The detection rules are as follows.
 
 - The first line begins with the indentation of the task line or single-line comment line above it + 4 spaces. There is no exception
-- Every line with the same indentation as the first line, other than a task line, is part of the comment. This includes Markdown lists, links, and fenced code blocks
+- Every line with the same indentation as the first line, other than a task line or a single-line comment line (`/// `), is part of the comment. This includes Markdown lists, links, and fenced code blocks
 - Subsequent lines have the same indentation as the previous multi-line comment line. A line that keeps the indentation but contains only spaces is also part of the comment
-- A line with a different indentation (shallower or deeper) or a completely empty line (zero characters) ends the comment. A more deeply indented line, such as a nested Markdown list item, is not part of the comment
-- A line starting with a task state mark is always a task line
+- A line with a different indentation (shallower or deeper) or a completely empty line (zero characters) ends the comment. Except inside a fenced code block, a more deeply indented line, such as a nested Markdown list item, is not part of the comment
+- When a fenced code block (3 or more backticks or tildes) begins at the same indentation as the multi-line comment, all lines until the matching closing fence of the same character, at least the same length, and the same indentation remain part of the comment (including deeper lines, empty lines, and lines starting with a state mark), with altodo syntax disabled inside
+- Outside a fenced code block, a line starting with a task state mark is always a task line
 
 Detection is performed line by line, using regular expressions and the state of the previous line. An indented line is not treated as a Markdown indented code block (section 6.1).
 
@@ -425,7 +426,7 @@ Detection is performed line by line, using regular expressions and the state of 
 #### Special Tags
 
 | Tag                 | Description                       |
-| ------------------- | --------------------------------- |
+|---------------------|-----------------------------------|
 | `#id:value`         | Unique identifier                 |
 | `#dep:value`        | Dependency (specify reference ID) |
 | `#group-start:date` | Group start date (color only)     |
@@ -469,7 +470,7 @@ A date that does not exist, such as `2026-02-30`, is not treated as a date. `alt
 The difference from today decides the face of the date and of the task text. `altodo--determine-due-date-face` and `altodo--determine-start-date-face` decide the date face; `altodo--due-overdue-severe-text-matcher` and `altodo--start-not-yet-text-matcher` decide the text face. Days are calendar days in the local time zone.
 
 | Condition                    | Date face                       | Task text face                          |
-| ---------------------------- | ------------------------------- | --------------------------------------- |
+|------------------------------|---------------------------------|-----------------------------------------|
 | Due 3 or more days ago       | `altodo-date-due-overdue-face`  | `altodo-due-overdue-severe-text-face`   |
 | Due 1 or 2 days ago          | `altodo-date-due-overdue-face`  | unchanged                               |
 | Due today                    | `altodo-date-due-today-face`    | unchanged                               |
@@ -533,8 +534,10 @@ When both the due date and the start date match a condition, each date is colore
 - `subtree`: A completed or cancelled task is moved with its descendants (subtasks, `///` lines and multi-line comments). If a descendant is not done, nothing is moved: a `user-error` by hand, skipped by the batch and automatic moves. The batch move and the automatic move handle only tasks without a parent, so a done subtask waits until the whole subtree is done. The manual move moves the subtree of a subtask even if its parent is not done. In the done file, the root is written with indent 0 and the relative indent of the descendants is kept
 - `line`: Only the task line and its multi-line comments are moved. Subtasks stay in the source buffer, and a done subtask leaves its parent
 - `altodo-move-done-task-alone` (`C-c C-t D`) moves in the `line` unit whatever `altodo-move-unit` is
-- If `altodo-move-after-days` is a number N, the batch and automatic moves take only tasks whose `#done` date is N or more days ago. The manual move is not affected. A task without a `#done` tag, or with a value that is not a date, is not moved. With `subtree`, every task of the subtree must meet the condition. The date is read as the date part of ISO 8601, a Unix time in seconds, or a date in `altodo-date-format`
-- The date of `#done` is the date in the time zone of the time that was written, and today's date is counted in the local time zone. If `altodo-use-local-timezone` is `nil` (recorded in UTC), the date of `#done` can differ from the local date by up to one day, so the judgment can be off by up to one day. The UTC offset of an ISO 8601 value is not used. Reason: the implementation judges by the date part only, and using the offset would treat it differently from a value with only a date or a Unix time
+- If `altodo-move-after-days` is a number N, the batch and automatic moves take only tasks whose `#done` date is N or more days ago. The manual move is not affected. A task without a `#done` tag, or with a value that is not a date, is not moved. With `subtree`, every task of the subtree must meet the condition. The date is read as ISO 8601, a Unix time in seconds, or a date in `altodo-date-format`
+- Time zone handling of `#done`: an ISO 8601 timestamp with a UTC offset (`Z` or `±HH:MM`) and a Unix time are converted to calendar dates in the local time zone before comparing with today. A date-only value (`YYYY-MM-DD`) or a timestamp without an offset is compared as a local calendar date
+- Heading hierarchy: the heading of a moved task is collected as a hierarchy path from the top-level heading to the nearest heading outside fenced code blocks (supporting both ATX and Setext headings, with Setext normalized to `#` / `##`). In the done file, the path is matched from the top by longest prefix, inserting only missing descendant headings and appending the entry at the end of the leaf section (preventing collisions between same-named subheadings under different parent headings)
+- Batch write optimization: `altodo-move-all-done-tasks` collects all movable entries and writes the done file once atomically instead of rewriting it per task
 
 
 #### Preconditions and Abnormal Cases of the Move
@@ -551,7 +554,7 @@ When both the due date and the start date match a condition, each date is colore
 The specifications of sidebar entries, DSL patterns, dynamic filters, the calendar, the agenda and heading jump are in `doc/design-filter.md`. This section gives only an overview.
 
 - Entry types: specified with `:type`. `nil`, `comment`, `group-header`, `separator`, `command`, `dynamic`, `search-simple`, `search-lambda`, `calendar`, `agenda`
-- Conditions: written as DSL patterns, combined with `and:`, `or:` and `not:`. Selecting several entries combines them with AND or OR
+- Conditions: written as DSL patterns. In addition to the legacy `and:`, `or:` and `not:` syntax, parenthesized logical expressions (e.g. `(open or progress) and due-date:today`), priority levels (`priority:>=2`), and completion dates (`done-date:this-week`) are supported. Selecting several entries combines them with AND or OR
 - Parent task conditions: the DSL patterns `parent-task-regexp:REGEXP` and `root-task-regexp:REGEXP` extract the tasks under a specific parent task
 - Count: `%n` in `:title` shows the number of matches. `:count-format` specifies whether the count is calculated
 
@@ -627,7 +630,7 @@ Layer 4: Priority (entire comments, strikethrough)
 ### 6.3 Override Flag Strategy
 
 | Layer | Element                 | Override Flag | Reason                                                |
-| ----- | ----------------------- | ------------- | ----------------------------------------------------- |
+|-------|-------------------------|---------------|-------------------------------------------------------|
 | 1     | Bracket/state character | `t`           | Finalize bracket and state character faces            |
 | 2     | Entire text             | `append`      | Prioritize markdown-mode faces, add altodo-mode faces |
 | 3     | Date-based text         | `prepend`     | Stack multiple faces                                  |

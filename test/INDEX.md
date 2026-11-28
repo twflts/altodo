@@ -4,7 +4,7 @@
 
 ## 使い方
 
-- 全体: 116 ファイル、1173 テスト
+- 全体: 117 ファイル、1186 テスト
 - 実行: `scripts/run-tests.sh [test/NAME.el]`。ベースラインとの差分だけを報告する
 - 関数に対応するテストを探す: `grep -l 'altodo--関数名' test/*.el`
 - 共通の道具: `test/altodo-test-helper.el`（`altodo-test-with-buffer`、`-with-temp-dir`、`-with-locals`、`-with-today`、`altodo-test-file`）
@@ -91,6 +91,7 @@
 | `dsl-date-compile-test` | 4 | Tests for compiling date patterns | `altodo--parse-due-date-condition`、`altodo--compile-simple-pattern` |  |
 | `due-date-filter-test` | 30 | Tests for due date filter | `altodo--parse-due-date-condition`、`altodo--line-due-date-value`、`altodo--due-date-matches-p` |  |
 | `helper-date-test` | 5 | Tests for date helper functions | `altodo--today-start`、`altodo--parse-date`、`altodo--days-diff` |  |
+| `spec-q1-q8-test` | 13 | Tests for Q1-Q8 unified specification and optimizations | `altodo--done-tag-days-ago`、`altodo--line-done-date-value`、`altodo-move-all-done-tasks` |  |
 | `start-date-filter-test` | 30 | Tests for start date filter | `altodo--start-date-matches-p`、`altodo--parse-start-date-condition`、`altodo--line-start-date-value` |  |
 | `utility-remaining-test` | 4 | Tests for remaining utility functions | `altodo--format-to-regex`、`altodo--date-regex-info`、`altodo--date-regex-match` |  |
 
@@ -114,7 +115,7 @@
 | `helper-id-test` | 4 | Tests for ID helper functions | `altodo--generate-id`、`altodo--find-task-by-id`、`altodo--get-task-id` |  |
 | `id-generation-test` | 6 | Tests for ID generation functions | `altodo--integer-to-base62`、`altodo--generate-tiny-id-sortable`、`altodo--generate-id` |  |
 | `id-test` | 2 | Tests for ID generation functions | `altodo--find-task-by-id`、`altodo--generate-id` |  |
-| `perf-cache-test` | 22 | Caches that speed up the fontification | `altodo--find-task-by-id`、`altodo-inline-code-cache`、`altodo--in-fenced-code-block-p` |  |
+| `perf-cache-test` | 22 | Caches that speed up the fontification | `altodo--find-task-by-id`、`altodo--in-fenced-code-block-p`、`altodo-inline-code-cache` |  |
 | `seq-tasks-tag-test` | 5 | Tests for the #seq-tasks tag detection | `altodo--is-seq-tasks-child-blocked-p`、`altodo--has-seq-tasks-tag`、`altodo-set-task-done` |  |
 | `seq-tasks-test` | 11 | Tests for seq-tasks | `altodo--has-seq-tasks-tag`、`altodo--is-seq-tasks-child-blocked-p` |  |
 | `user-command-advanced-test` | 2 | Tests for advanced user commands | `altodo-insert-id`、`altodo-add-subtask` |  |

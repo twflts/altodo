@@ -25,3 +25,9 @@ old/
 project.altodo
 tmp/
 too_old_past_materials/
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd

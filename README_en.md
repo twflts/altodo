@@ -295,16 +295,17 @@ In the done file, the root of the moved subtree is written with indent 0, and th
 
 If `altodo-move-after-days` is a number N, the batch move (`M-x altodo-move-all-done-tasks`) and the automatic move take only tasks whose `#done` date is N or more days ago. The manual move (`C-c C-t d`, `C-c C-t D`) is not affected.
 
-- The `#done` value is read as an ISO 8601 date or time (the date part is used), a Unix time in seconds, or a date in `altodo-date-format`
+- The `#done` value is read as an ISO 8601 date or timestamp, a Unix time in seconds, or a date in `altodo-date-format`
 - A task without a `#done` tag, or with a value that is not a date, is not moved
-- Time zone: the date of `#done` is the date in the time zone of the time that was written. Today's date is counted in the local time zone. If `altodo-use-local-timezone` is `nil` (recorded in UTC), the date of `#done` can differ from the local date by up to one day, so the judgment of N days can be off by up to one day. The UTC offset (such as `+09:00`) of an ISO 8601 value is not used for the judgment
+- Time zone: offset ISO 8601 timestamps (`Z` or `±HH:MM`) and Unix times are converted to calendar dates in the local time zone before comparing with today. Date-only values and timestamps without an offset are compared as local calendar dates
 - With the unit `subtree`, every task of the subtree must meet the condition. With `line`, only that task is checked
 
 
 #### Done File
 
 - Done tasks move to `{original-filename}_done.altodo`
-- Grouped by heading (section)
+- Grouped by heading hierarchy outside fenced code blocks (supporting ATX and Setext headings normalized to ATX, preventing collisions between same-named subheadings under different parent headings)
+- Batch move (`altodo-move-all-done-tasks`) writes all collected entries to the done file in a single atomic write
 - Multi-line comments move with task
 - Blank lines preserved
 - Nothing is moved, and an error is signaled, if the buffer is read-only or the done file cannot be written (it is a directory, or its parent directory is not writable)
@@ -355,7 +356,7 @@ M-x altodo-stop-auto-move-timer
 #### Basic Settings
 
 | Variable                                       | Description                                                                            | Default |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------- | ------- |
+|------------------------------------------------|----------------------------------------------------------------------------------------|---------|
 | `altodo-indent-size`                           | Indent size (spaces)                                                                   | `4`     |
 | `altodo-enable-markdown-in-multiline-comments` | Enable Markdown formatting in multi-line comments                                      | `t`     |
 | `altodo-auto-save`                             | Auto-save file on task state change                                                    | `nil`   |
@@ -366,7 +367,7 @@ M-x altodo-stop-auto-move-timer
 #### Sidebar Settings
 
 | Variable                                | Description                                               | Default |
-| --------------------------------------- | --------------------------------------------------------- | ------- |
+|-----------------------------------------|-----------------------------------------------------------|---------|
 | `altodo-sidebar-modeline-enabled`       | Show filter state in sidebar mode line                    | `t`     |
 | `altodo-sidebar-dynamic-count-enabled`  | Dynamically update count with multiple filters            | `t`     |
 | `altodo-sidebar-position`               | Sidebar position (`left`, `right`, `above` or `below`)    | `'left` |
@@ -401,7 +402,7 @@ These commands filter without the sidebar. Running one clears the selection of t
 #### Date/ID Settings
 
 | Variable                          | Description                         | Default        |
-| --------------------------------- | ----------------------------------- | -------------- |
+|-----------------------------------|-------------------------------------|----------------|
 | `altodo-date-format`              | Date format (nil for ISO 8601)      | `nil`          |
 | `altodo-week-start-day`           | Week start day (0=Sunday, 1=Monday) | `0`            |
 | `altodo-done-tag-datetime-format` | #done tag timestamp format          | `nil`          |
@@ -455,7 +456,7 @@ ID tag format for `C-c C-i` insertion.
 #### Task Move Settings
 
 | Variable                             | Description                                  | Default   |
-| ------------------------------------ | -------------------------------------------- | --------- |
+|--------------------------------------|----------------------------------------------|-----------|
 | `altodo-done-file-prefix`            | Done file prefix                             | `"_done"` |
 | `altodo-move-unit`                   | Unit of the move (`subtree` or `line`)       | `subtree` |
 | `altodo-auto-move-interval`          | Auto-move execution interval (seconds)       | `3600`    |
@@ -473,7 +474,7 @@ The commands that find out why altodo behaves as it does are in a separate file,
 #### Default Filter Settings
 
 | Variable                         | Description                     | Default   |
-| -------------------------------- | ------------------------------- | --------- |
+|----------------------------------|---------------------------------|-----------|
 | `altodo-default-filter-patterns` | Default sidebar filter patterns | See below |
 
 ```elisp
@@ -540,7 +541,7 @@ Entries whose code does not run are still shown in the sidebar. The count is sho
 Choose the policy with `altodo-locals-code-policy`.
 
 | Value     | Behavior                                                                                  |
-| --------- | ----------------------------------------------------------------------------------------- |
+|-----------|-------------------------------------------------------------------------------------------|
 | `deny`    | Default. The code does not run                                                            |
 | `confirm` | Asks when you select an entry whether to trust the file (SHA-256). Only trusted files run |
 | `allow`   | Always runs. Use only in directories you trust                                            |

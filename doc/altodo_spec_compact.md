@@ -6,15 +6,15 @@ altodo: TODO format embeddable in Markdown/CommonMark. Extension: `.altodo`. MIT
 ## Line Grammar
 
 ```
-TASK_LINE    := INDENT STATE SP {FLAG SP} BODY
+TASK_LINE    := INDENT STATE (SP {FLAG SP} BODY | EOL)
 COMMENT_LINE := INDENT "///" SP {FLAG SP} BODY   ; detached note (NOT part of the task); single line only
 MULTILINE    := INDENT BODY            ; INDENT = indent of the task/"///" line above + 4 spaces
 MARKDOWN     := any line not matching above patterns
 
-STATE := "[ ]" | "[@]" | "[w]" | "[x]" | "[~]"
+STATE := "[ ]" | "[@]" | "[w]" | "[x]" | "[~]"   ; lowercase only
 FLAG  := "+" | "!" | "!!" | "!!!"   ; at most one star and one priority, in any order
 SP    := " " (exactly one space)
-INDENT := 0 or more spaces (multiples of 4 for nesting)
+INDENT := 0 or more spaces (spaces only, never tabs; multiples of 4 for nesting)
 BODY  := text with optional inline elements (tags, dates, @person/place)
 ```
 
@@ -36,7 +36,7 @@ Child indent = parent indent + 4 spaces. Unlimited depth. Applies to tasks, sing
 
 ## Multi-line Comments
 
-The first line of a multi-line comment is indented by exactly the indent of the line above it (a task line or a `///` comment) + 4 spaces, and it attaches to that line. Both a task line and a `///` comment can carry a multi-line comment. Every line at that indent that is not a task line is comment text, including Markdown lists, `[text](url)` links, and fenced code blocks. Following lines keep the same indent as the previous multi-line comment line. A line keeping that indent (including a blank line with trailing spaces) is comment text; a fully blank line (zero chars) ends the comment, and so does any line with a different indent. There is no exception: a more deeply indented line, such as a nested Markdown list item, is not part of the comment. A line starting with a STATE mark is always a task, never comment text; to include such text verbatim, wrap it in a fenced code block.
+The first line of a multi-line comment is indented by exactly the indent of the line above it (a task line or a `///` comment) + 4 spaces, and it attaches to that line. Both a task line and a `///` comment can carry a multi-line comment. Every line at that indent that is neither a task line nor a `///` comment line is comment text, including Markdown lists, `[text](url)` links, and fenced code blocks. Following lines keep the same indent as the previous multi-line comment line. A line keeping that indent (including a blank line with trailing spaces) is comment text; a fully blank line (zero chars) ends the comment, and so does any line with a different indent, with one exception: when a fenced code block (3+ backticks or tildes) starts at the comment indent, all lines until the matching closing fence at the same indent (including deeper-indented lines, fully blank lines, and lines starting with a STATE mark) remain part of the multi-line comment with altodo syntax disabled. Outside a fenced code block, a more deeply indented line (such as a nested Markdown list item) is not part of the comment, and a line starting with a STATE mark is always a task.
 
 ```
 [ ] parent
@@ -68,6 +68,9 @@ Do NOT stack `///` lines to write a task's description; use the no-marker form i
 
 
 ## Inline Elements (in BODY of task lines, comment lines, and Markdown headings)
+
+Inline elements inside inline code spans or fenced code blocks are disabled for both highlighting and filtering. In Markdown headings, inline elements are for display/highlighting only; filter matching targets task lines and `///` comment lines.
+
 
 ### Tags
 

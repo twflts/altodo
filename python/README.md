@@ -1,0 +1,229 @@
+# altodo.py — altodo Python CLI
+
+`altodo.py` は、`.altodo` ファイルをコマンドラインから絞り込み・アーカイブ移動するための単一ファイル Python CLI ツールである。
+Python 3.10 以上と標準ライブラリのみで動作し、外部パッケージのインストールは不要である（MIT ライセンス）。
+
+- AI エージェント向けの簡潔な英語リファレンス: `altodo_py_README_compact.md`
+- フォーマット仕様: `../doc/altodo_spec_compact.md`（詳細版: `../doc/altodo_spec.md`）
+- 詳細仕様・異常系設計: `doc/spec.md`
+
+
+## 機能概要
+
+本ツールは単一スクリプトに 2 つのサブコマンドを備える。
+
+- `filter`: `altodo.el` 互換 DSL・拡張 DSL（優先度段階・`done-date`・括弧付き論理式）および簡易 CLI オプションで条件一致行を抽出し、標準出力へ出力する
+- `move-done`: 完了（`[x]`）・廃止（`[~]`）タスクを done ファイルへ一括移動する。親見出し階層パスの保持、Setext 見出しの ATX 正規化、`#done` 経過日数判定、原子的ファイル置換に対応する
+
+
+## セットアップと実行
+
+`altodo.py` 単体を任意のディレクトリへコピーするだけで利用できる。
+
+```bash
+# 直接実行する場合
+chmod +x altodo.py
+./altodo.py --help
+
+# python3 経由で実行する場合
+python3 altodo.py filter --help
+python3 altodo.py move-done --help
+```
+
+AI エージェントと併用して配布する場合は、`altodo.py`・`altodo_py_README_compact.md`・`altodo_spec_compact.md` の 3 ファイルを同じ場所へ配置する。
+
+
+## `filter` サブコマンド
+
+```text
+python3 altodo.py filter [FILE] [OPTIONS]
+```
+
+`FILE` を省略するか `-` を指定すると標準入力から読み込む。
+意図しない全量出力を防ぐため、フィルタ条件を 1 つも指定しない実行は終了コード `2` で失敗する（全行出力したい場合は `-p any-line` を明示する）。
+
+
+### 基本的な使い方
+
+```bash
+# 未着手 ([ ]) と進行中 ([@]) のみ抽出（既定の --context heading-only で親見出し付き出力）
+python3 altodo.py filter todo.altodo -s "[ ],[@]"
+
+# マッチ行のみを元ファイルの行番号付きで出力
+python3 altodo.py filter todo.altodo -s open,progress -c none -n
+
+# 括弧付き論理式で優先度 2 以上かつ今週期日の未完了タスクを抽出
+python3 altodo.py filter todo.altodo -p "(open or progress) and priority:>=2 and due-date:this-week"
+
+# タグ・担当者・期日を簡易オプションで AND 結合
+python3 altodo.py filter todo.altodo --tag work --person alice --due within:7
+
+# 複数条件を OR 結合し、該当タスク件数のみ取得
+python3 altodo.py filter todo.altodo --tag urgent --priority --combine or --count
+
+# パイプ経由で標準入力を絞り込み、付随する複数行コメントも表示
+cat todo.altodo | python3 altodo.py filter - -p "tag:design" -c all
+```
+
+
+### 絞り込み条件オプション
+
+以下のオプションは複数回指定できる。複数指定時は既定で AND 結合となり、`--combine or` で OR 結合、`--invert` で結合後の結果を反転できる。
+
+- `-p, --pattern DSL`: レガシー DSL または括弧付き論理式構文のパターン文字列
+- `-s, --state STATES`: タスク状態の絞り込み。カンマ区切りで複数指定でき、状態名（`open`・`progress`・`waiting`・`done`・`cancelled`）、ブラケット表記（`[ ]`・`[@]`・`[w]`・`[x]`・`[~]`）、1 文字表記（` `・`@`・`w`・`x`・`~`）を受け付ける。1 つの `-s` 内の複数値は OR として評価する
+- `--due COND` / `--start COND` / `--done-date COND`: 期日・開始日・`#done` 完了日の条件（各 `*-date:COND` と同値）
+- `--tag TAG` / `--person NAME`: タグ・担当者による絞り込み（先頭の `#`・`@` は省略可）
+- `--priority` / `--priority-level SPEC` / `--star`: 優先度フラグ・優先度段階（`1`〜`3`、`>=2` など）・スターフラグ
+- `--heading REGEXP`: 見出し配下のタスク行・`///` 行・複数行コメント行の絞り込み（Python `re` 正規表現）
+- `--text STRING` / `--regexp REGEXP`: タスク行・`///` 行に対する部分文字列一致・正規表現一致
+- `--level N`: ネストレベル（先頭スペース数を 4 で割った商）が N の行
+- `--combine {and,or}`（既定 `and`） / `--invert`（既定オフ）: 複数条件の結合方法と結果反転
+
+
+### 出力制御・日付オプション
+
+- `-c, --context {heading-only,all,none}`（既定 `heading-only`）:
+  - `heading-only`: マッチ行に加え、包含する親見出し（ATX・Setext 題と下線）と区切り空行（連続空行は 1 行へ圧縮）を出力する
+  - `all`: `heading-only` に加え、マッチ行に付随する複数行コメントも出力する
+  - `none`: マッチした行のみ出力する
+- `--multiline-comment {auto,show,hide}`（既定 `auto`）: 複数行コメントの出力制御（`auto` は `--context all` 時のみ出力、`show` は常に出力、`hide` は常に出力しない）
+- `-n, --line-number`: 各出力行の先頭に、元ファイルの 1 始まり行番号を `N:` 形式で付与する
+- `--count` / `--count-include-others`: マッチ件数のみ 1 行で出力する。既定ではタスク行のみ計上し、`--count-include-others` 指定時はコメント行・見出し行なども計上する
+- `--case-sensitive`: `text`・`regexp`・`heading`・`parent-task-regexp`・`root-task-regexp`・`multiline-comment-contains` で大文字小文字を区別する（既定は区別しない）
+- `--date-format FORMAT`（既定 `%Y-%m-%d`）: 入力および条件内の日付書式（`%Y`・`%m`・`%d` を各 1 回含むこと）
+- `--week-start {0..6}`（既定 `0`）: `this-week` 判定に用いる週開始曜日（`0` は日曜、`1` は月曜、…、`6` は土曜）
+- `--today YYYY-MM-DD`（既定はローカル現在日）: 相対日付条件の基準日を固定する
+
+
+## DSL リファレンス
+
+演算子名・パターン名は小文字のみを受け付ける。未知のパターン名や不正な正規表現・存在しない日付はコンパイル時に終了コード `2` で失敗する。
+正規表現エンジンには Python 標準の `re` を使用する。
+
+インラインコード（バッククォート囲み）内、フェンス付きコードブロック内、および Markdown 見出し内の `#tag`・`@person`・日付はフィルタ照合の対象外である。
+
+
+### 単純パターン（14 種）
+
+- 状態（5 種）: `open`、`progress`、`waiting`、`done`、`cancelled`
+- フラグ（2 種）: `priority`（優先度 1〜3 いずれかを持つタスク行・`///` 行）、`star`（スターを持つタスク行・`///` 行）
+- 行種別・構造（7 種）: `has-multiline-comment`、`task`、`comment`、`multiline-comment`、`heading`、`empty-line`、`any-line`
+
+
+### 引数付きパターン（19 種）
+
+#### 単一条件（8 種）
+
+- `tag:NAME` / `tag:NAME:VALUE`（タグ名は大小区別なし、値は大小区別あり）
+- `person:NAME`（担当者名、大小区別なし）
+- `priority:SPEC`（`1`〜`3` または `>`・`<`・`=`・`>=`・`<=` + `1`〜`3`。優先度なしの行は不一致）
+- `text:STRING` / `regexp:REGEXP`（タスク行・`///` 行が対象）
+- `level:N`（0 以上の整数）
+- `heading:REGEXP`（一致見出し配下のタスク行・`///` 行・複数行コメント行。子見出し配下を含む）
+- `tag-value:KEY SPEC`（完全一致 `KEY VALUE`、OR 一致 `KEY (V1 V2)`、数値比較 `KEY (OP N)`）
+
+
+#### 複数値・階層・コメント（8 種）
+
+- `state-any:S1,S2,...`、`has-any-flag:star,priority`、`has-any-tag:T1,T2,...`、`has-all-tags:T1,T2,...`、`has-any-person:P1,P2,...`（レガシー論理演算内では `,` の代わりに `|` 区切りを使う）
+- `parent-task-regexp:REGEXP`（自身または直接の親タスク行が一致。見出しでリセット）
+- `root-task-regexp:REGEXP`（自身またはインデント 0 のルート親タスク行が一致。見出しでリセット）
+- `multiline-comment-contains:REGEXP`（付随する複数行コメントのいずれかの行が一致）
+
+
+#### 日付条件（3 種、タスク行・`///` 行のみ対象）
+
+- `due-date:COND`（`-> DATE`）、`start-date:COND`（`DATE ->`）、`done-date:COND`（`#done` の解決済みローカル暦日）
+
+| 条件                                  | 対象種別                         | 意味                                 |
+|---------------------------------------|----------------------------------|--------------------------------------|
+| `today` / `tomorrow`                  | 共通                             | 基準日当日 / 翌日                    |
+| `this-week` / `this-month`            | 共通                             | 基準日から週末 / 月末まで            |
+| `within:N` / `past:N`                 | 共通                             | 基準日から N 日以内 / N 日以上前     |
+| `DATE` / `before:DATE` / `after:DATE` | 共通                             | 指定日一致 / より前 / より後         |
+| `between:START:END`                   | 共通                             | `START <= date <= END`（逆転エラー） |
+| `overdue`                             | `due-date`                       | 基準日より前（期日超過）             |
+| `passed` / `not-yet`                  | `start`（`passed` は `done` 可） | 基準日より前 / より後                |
+
+
+### 論理演算（括弧付き論理式とレガシー記法）
+
+新規記述では、ネストや空白・カンマ付き引数に強い括弧付き論理式構文を推奨する。
+
+- 優先順位: `not` > `and` > `or`（入れ子上限 64）
+- クォート引数: 空白・カンマ・括弧を含む引数はダブルクォートで囲み、内部の `"` と `\` は `\"`・`\\` でエスケープする
+- 例: `(open or progress) and not tag:hold`、`text:"a, b" and priority:>=2`
+- レガシー記法（後方互換）: `and:P1,P2,...`、`or:P1,P2,...`、`not:P`（`not:` への複数オペランド指定はエラー）
+
+
+## `move-done` サブコマンド
+
+```text
+python3 altodo.py move-done FILE [OPTIONS]
+```
+
+完了（`[x]`）および廃止（`[~]`）タスクを done ファイルへ一括移動する。標準入力 `-` は指定できない。
+ファイルを書き換える操作のため、初回や条件確認時は `--dry-run -v` の併用を推奨する。
+
+
+### 基本的な使い方
+
+```bash
+# 移動対象と移動先を事前確認（ファイルは変更しない）
+python3 altodo.py move-done todo.altodo --dry-run -v
+
+# 既定の todo_done.altodo へ移動（通常成功時は無出力）
+python3 altodo.py move-done todo.altodo
+
+# 移動先を指定し、完了から 7 日以上経過したタスクのみ移動して件数を表示
+python3 altodo.py move-done todo.altodo -o archive/done.altodo --after-days 7 -v
+
+# 親タスクの状態にかかわらず、終了済みの単一行 (+ 複数行コメント) 単位で移動
+python3 altodo.py move-done todo.altodo --unit line
+```
+
+
+### オプション一覧
+
+| オプション              | 既定値             | 説明                                                                      |
+|-------------------------|--------------------|---------------------------------------------------------------------------|
+| `-o, --done-file PATH`  | `<stem>_done<ext>` | 移動先ファイルパス（例: `notes/todo.altodo` → `notes/todo_done.altodo`） |
+| `--done-suffix STR`     | `_done`            | `-o` 省略時に語幹へ付ける接尾辞（空・`/`・`\`・`..` は不可）              |
+| `--unit {subtree,line}` | `subtree`          | `subtree`: 親なしの全終了サブツリー単位 / `line`: 単一行+複数行コメント   |
+| `--after-days N`        | なし               | `#done` の解決済みローカル暦日が基準日から N 日以上前のみ移動             |
+| `--date-format FMT`     | `%Y-%m-%d`         | `#done` フォールバック解析用の日付書式                                    |
+| `--today YYYY-MM-DD`    | ローカル現在日     | `--after-days` の経過日数計算に用いる基準日                               |
+| `--allow-done-file`     | オフ               | 既に `--done-suffix` で終わる入力ファイルへの実行を許可                   |
+| `--dry-run`             | オフ               | 書き込みを行わず移動対象件数・パス（`-v` 併用時は内容）を表示             |
+| `-v, --verbose`         | オフ               | 成功時に `Moved N task(s) to PATH` を標準出力へ表示                       |
+
+
+### 見出し階層の保持と安全なファイル更新
+
+- 見出し階層パス保持: 移動元タスクを包含する全親見出し（Setext は ATX へ正規化、コードブロック内 `#` は無視）を done ファイル上で最長一致照合し、既存セクション配下または不足見出しを補って挿入する。見出しなしのタスクは末尾へ追記する
+- `#done` タイムゾーン解釈: オフセット付き ISO 8601（`Z`・`±HH:MM`・`±HHMM`）および 9 桁以上の Unix 秒はローカルタイムゾーンの暦日へ変換してから `--after-days` を判定する
+- 原子的更新と途中失敗の保護: 事前検証完了後、`done ファイル → 元ファイル` の順に一時ファイル + `fsync` + `os.replace` で実体ファイルを置換する（シンボリックリンク自体は破壊せず参照先実体を更新し、パーミッション・改行コードも保持する）。元ファイル更新失敗時はタスク消失を防ぐため done 側を保持し、重複確認の案内を標準エラー出力へ通知する
+- 0 件時の無変更: 移動対象が 0 件の場合、元ファイル・done ファイルのいずれも作成・更新しない
+
+
+## 終了コードとトラブルシューティング
+
+| 終了コード | 分類             | 主な原因と対処                                                                            |
+|------------|------------------|-------------------------------------------------------------------------------------------|
+| `0`        | 正常終了         | 抽出完了（0 件含む）、移動完了（0 件含む）、`--dry-run` 完了                              |
+| `1`        | 実行時エラー     | 未存在・権限・UTF-8 不正・NUL・同一ファイル・`_done` ガード（`--allow-done-file`）        |
+| `2`        | 引数・構文エラー | 条件未指定（`-p any-line`）・不正 DSL・`not:a,b`・`between` 逆転・無効日付・`move-done -` |
+
+
+## 開発・テスト
+
+リポジトリルートで単体テスト・結合テスト・ローカル CI・変異テストを実行できる。
+
+```bash
+# Python 単体・結合・E2E・回帰テスト
+python3 -B -m unittest discover -s python/tests -v
+
+# リポジトリ全体のローカル CI（Emacs + Python）
+bash scripts/ci.sh
+```

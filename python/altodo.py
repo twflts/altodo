@@ -1,0 +1,3397 @@
+#!/usr/bin/env python3
+# altodo.py — Version 0.1.0 | License: MIT | Copyright (c) 2026 twofaults
+"""altodo Python CLI（単一ファイル配布版・標準ライブラリのみ）。
+
+`.altodo` ファイルから完了 (`[x]`)・廃止 (`[~]`) タスクを done ファイルへ
+一括移動する `move-done` と、altodo.el 互換 DSL・拡張 DSL・簡易オプションで
+絞り込んだ行を標準出力へ出力する `filter` を提供する。
+
+動作環境: Python 3.10 以上（外部依存なし）。ライセンス: MIT。
+
+アーキテクチャ構成（依存方向は上 → 下の単方向のみ）:
+    Section 1: Constants & Enums          共通定数・列挙型（値の正本）
+    Section 2: Exception Hierarchy        独自例外と終了コード定義
+    Section 3: Parser & Inline Extractors 1 パス O(N) 構文解析・インライン抽出
+    Section 4: DSL Compiler & Context     DSL コンパイラ・条件合成・表示コンテキスト
+    Section 5: Mover & Atomic File I/O    終了タスク抽出・O(N+E) 階層挿入・原子的更新
+    Section 6: CLI Entrypoint             argparse・サブコマンド実行・main()
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import math
+import os
+import re
+import stat
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import date, datetime
+from enum import Enum, IntEnum
+from typing import Callable, NoReturn, Sequence
+
+__all__ = [
+    # Metadata
+    "__version__",
+    "__license__",
+    # Section 1: Constants & Enums
+    "TaskState",
+    "MoveUnit",
+    "DisplayContext",
+    "MultilineMode",
+    "CombineMode",
+    "ExitCode",
+    "INDENT_SIZE",
+    "COMMENT_MARKER",
+    "FLAG_STAR",
+    "FLAG_PRIORITY",
+    "MAX_PRIORITY_LEVEL",
+    "DEFAULT_DONE_SUFFIX",
+    "DEFAULT_DATE_FORMAT",
+    "DEFAULT_WEEK_START",
+    "EXPR_MAX_DEPTH",
+    "STATE_NAME_TO_STATE",
+    "STATE_CHAR_TO_STATE",
+    "STATE_BRACKET_TO_STATE",
+    "FINISHED_STATES",
+    "SIMPLE_PATTERNS",
+    "ARG_PATTERNS",
+    "SPACE_ARG_PATTERNS",
+    "LEGACY_LOGIC_OPS",
+    "VALID_FLAG_NAMES",
+    # Section 2: Exception Hierarchy
+    "AltodoError",
+    "CliUsageError",
+    "DslSyntaxError",
+    "MovePreconditionError",
+    "FileOperationError",
+    # Section 3: Parser & Inline Extractors
+    "LineKind",
+    "HeadingInfo",
+    "LineInfo",
+    "ParsedDocument",
+    "is_strict_int",
+    "validate_date_format",
+    "compile_date_format_regex",
+    "parse_date_with_format",
+    "decode_altodo_bytes",
+    "split_altodo_text",
+    "read_altodo_file",
+    "mask_inline_code",
+    "parse_flags",
+    "extract_tags",
+    "extract_done_tag_value",
+    "extract_persons",
+    "extract_dates",
+    "resolve_done_date",
+    "parse_document",
+    # Section 4: DSL Compiler & Context
+    "LinePredicate",
+    "FilterConfig",
+    "split_legacy_logic_args",
+    "is_expression_syntax",
+    "compile_single_pattern",
+    "compile_dsl",
+    "parse_state_option",
+    "combine_predicates",
+    "parse_today_option",
+    "validate_week_start",
+    "match_document_lines",
+    "compute_display_lines",
+    "count_matches",
+    "format_output_lines",
+    # Section 5: Mover & Atomic File I/O
+    "MovableEntry",
+    "MovePlan",
+    "validate_done_suffix",
+    "validate_after_days",
+    "resolve_default_done_path",
+    "validate_move_preconditions",
+    "extract_movable_entries",
+    "build_updated_source_lines",
+    "build_updated_done_lines",
+    "serialize_lines",
+    "atomic_write_bytes",
+    "plan_move_done",
+    "execute_move_done",
+    # Section 6: CLI Entrypoint
+    "main",
+]
+
+
+# ============================================================================
+# Section 1: Constants & Enums
+# 共通定数・列挙型（フォーマット規則および既定値の正本）。
+# ============================================================================
+
+
+__version__: str = "0.1.0"
+__license__: str = "MIT"
+
+
+class TaskState(str, Enum):
+    """タスク行の 5 種類の状態文字（小文字のみ）。"""
+
+    OPEN = " "
+    PROGRESS = "@"
+    WAITING = "w"
+    DONE = "x"
+    CANCELLED = "~"
+
+
+class MoveUnit(str, Enum):
+    """move-done の移動単位。"""
+
+    SUBTREE = "subtree"
+    LINE = "line"
+
+
+class DisplayContext(str, Enum):
+    """filter の表示コンテキスト。"""
+
+    HEADING_ONLY = "heading-only"
+    ALL = "all"
+    NONE = "none"
+
+
+class MultilineMode(str, Enum):
+    """filter の複数行コメント表示制御。"""
+
+    AUTO = "auto"
+    SHOW = "show"
+    HIDE = "hide"
+
+
+class CombineMode(str, Enum):
+    """filter の複数条件結合モード。"""
+
+    AND = "and"
+    OR = "or"
+
+
+class ExitCode(IntEnum):
+    """CLI の終了コード。"""
+
+    OK = 0
+    RUNTIME_ERROR = 1
+    USAGE_ERROR = 2
+
+
+INDENT_SIZE: int = 4
+COMMENT_MARKER: str = "///"
+FLAG_STAR: str = "+"
+FLAG_PRIORITY: str = "!"
+MAX_PRIORITY_LEVEL: int = 3
+
+DEFAULT_DONE_SUFFIX: str = "_done"
+DEFAULT_DATE_FORMAT: str = "%Y-%m-%d"
+DEFAULT_WEEK_START: int = 0
+EXPR_MAX_DEPTH: int = 64
+
+STATE_NAME_TO_STATE: dict[str, TaskState] = {
+    "open": TaskState.OPEN,
+    "progress": TaskState.PROGRESS,
+    "waiting": TaskState.WAITING,
+    "done": TaskState.DONE,
+    "cancelled": TaskState.CANCELLED,
+}
+
+STATE_CHAR_TO_STATE: dict[str, TaskState] = {
+    state.value: state for state in TaskState
+}
+
+STATE_BRACKET_TO_STATE: dict[str, TaskState] = {
+    f"[{state.value}]": state for state in TaskState
+}
+
+FINISHED_STATES: frozenset[TaskState] = frozenset(
+    {TaskState.DONE, TaskState.CANCELLED}
+)
+
+SIMPLE_PATTERNS: frozenset[str] = frozenset(
+    {
+        "done",
+        "progress",
+        "waiting",
+        "open",
+        "cancelled",
+        "priority",
+        "star",
+        "has-multiline-comment",
+        "task",
+        "comment",
+        "multiline-comment",
+        "heading",
+        "empty-line",
+        "any-line",
+    }
+)
+
+ARG_PATTERNS: frozenset[str] = frozenset(
+    {
+        "tag",
+        "person",
+        "priority",
+        "text",
+        "regexp",
+        "level",
+        "heading",
+        "due-date",
+        "start-date",
+        "done-date",
+        "tag-value",
+        "state-any",
+        "has-any-flag",
+        "has-any-tag",
+        "has-all-tags",
+        "has-any-person",
+        "parent-task-regexp",
+        "root-task-regexp",
+        "multiline-comment-contains",
+    }
+)
+
+SPACE_ARG_PATTERNS: frozenset[str] = frozenset(
+    {
+        "text",
+        "regexp",
+        "heading",
+        "tag-value",
+        "parent-task-regexp",
+        "root-task-regexp",
+        "multiline-comment-contains",
+    }
+)
+
+LEGACY_LOGIC_OPS: frozenset[str] = frozenset({"and", "or", "not"})
+
+VALID_FLAG_NAMES: frozenset[str] = frozenset({"star", "priority"})
+
+
+# ============================================================================
+# Section 2: Exception Hierarchy
+# 終了コードと対応する独自例外階層（AltodoError 基底）。
+# ============================================================================
+
+
+class AltodoError(Exception):
+    """altodo CLI の基底例外。"""
+
+    exit_code: int = int(ExitCode.RUNTIME_ERROR)
+
+    def __init__(self, message: str, *, hint: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
+class CliUsageError(AltodoError):
+    """引数・オプション指定の誤り（終了コード 2）。"""
+
+    exit_code: int = int(ExitCode.USAGE_ERROR)
+
+
+class DslSyntaxError(AltodoError):
+    """DSL パターン・正規表現・日付条件の構文誤り（終了コード 2）。"""
+
+    exit_code: int = int(ExitCode.USAGE_ERROR)
+
+
+class MovePreconditionError(AltodoError):
+    """move-done の事前検証違反（終了コード 1）。"""
+
+    exit_code: int = int(ExitCode.RUNTIME_ERROR)
+
+
+class FileOperationError(AltodoError):
+    """ファイル読み込み・書き込み・デコード失敗（終了コード 1）。"""
+
+    exit_code: int = int(ExitCode.RUNTIME_ERROR)
+
+
+# ============================================================================
+# Section 3: Parser & Inline Extractors
+# UTF-8/NUL 検証、インライン抽出、1 パス O(N) 文書解析。
+# ============================================================================
+
+
+class LineKind(str, Enum):
+    """解析後の行種別。"""
+
+    TASK = "task"
+    COMMENT = "comment"
+    MULTILINE_COMMENT = "multiline-comment"
+    HEADING = "heading"
+    SETEXT_UNDERLINE = "setext-underline"
+    EMPTY = "empty"
+    CODE_BLOCK = "code-block"
+    OTHER = "other"
+
+
+@dataclass(frozen=True)
+class HeadingInfo:
+    """トップレベル見出しの構造と範囲（行インデックスはすべて 0 始まり）。"""
+
+    index: int
+    line_idx: int
+    underline_idx: int | None
+    level: int
+    text: str
+    is_setext: bool
+    content_start: int
+    section_end: int
+    direct_end: int
+    path: tuple[tuple[int, str], ...]
+
+
+@dataclass
+class LineInfo:
+    """1 行分の解析結果。"""
+
+    line_idx: int
+    raw: str
+    kind: LineKind
+    indent: int
+    state: TaskState | None = None
+    body: str = ""
+    has_star: bool = False
+    priority: int = 0
+    heading_idx: int | None = None
+    enclosing_headings: tuple[int, ...] = ()
+    parent_task_idx: int | None = None
+    root_task_idx: int | None = None
+    multiline_comment_range: tuple[int, int] | None = None
+    in_comment_fence: bool = False
+
+
+@dataclass
+class ParsedDocument:
+    """文書全体の解析結果。"""
+
+    lines: list[LineInfo]
+    headings: list[HeadingInfo]
+    newline: str = "\n"
+    has_trailing_newline: bool = True
+    date_format: str = DEFAULT_DATE_FORMAT
+
+    def __post_init__(self) -> None:
+        self._tags_cache: dict[int, list[tuple[str, str | None]]] = {}
+        self._persons_cache: dict[int, list[str]] = {}
+        self._dates_cache: dict[int, tuple[date | None, date | None]] = {}
+        self._done_date_cache: dict[int, date | None] = {}
+
+    def line_tags(self, line_idx: int) -> list[tuple[str, str | None]]:
+        """指定行のタグ一覧を返す（タスク行・/// 行のみ対象）。"""
+        cached = self._tags_cache.get(line_idx)
+        if cached is not None:
+            return cached
+        info = self.lines[line_idx]
+        if info.kind in (LineKind.TASK, LineKind.COMMENT):
+            result = extract_tags(info.raw)
+        else:
+            result = []
+        self._tags_cache[line_idx] = result
+        return result
+
+    def line_persons(self, line_idx: int) -> list[str]:
+        """指定行の担当者一覧を返す（タスク行・/// 行の本文のみ対象）。"""
+        cached = self._persons_cache.get(line_idx)
+        if cached is not None:
+            return cached
+        info = self.lines[line_idx]
+        if info.kind in (LineKind.TASK, LineKind.COMMENT):
+            result = extract_persons(info.body)
+        else:
+            result = []
+        self._persons_cache[line_idx] = result
+        return result
+
+    def line_dates(self, line_idx: int) -> tuple[date | None, date | None]:
+        """指定行の (開始日, 期日) を返す（タスク行・/// 行のみ対象）。"""
+        cached = self._dates_cache.get(line_idx)
+        if cached is not None:
+            return cached
+        info = self.lines[line_idx]
+        if info.kind in (LineKind.TASK, LineKind.COMMENT):
+            result = extract_dates(info.raw, self.date_format)
+        else:
+            result = (None, None)
+        self._dates_cache[line_idx] = result
+        return result
+
+    def line_done_date(self, line_idx: int) -> date | None:
+        """指定行の #done 解決済みローカル暦日を返す（タスク行・/// 行のみ対象）。"""
+        if line_idx in self._done_date_cache:
+            return self._done_date_cache[line_idx]
+        value = extract_done_tag_value(self.line_tags(line_idx))
+        result = (
+            resolve_done_date(value, self.date_format)
+            if value is not None
+            else None
+        )
+        self._done_date_cache[line_idx] = result
+        return result
+
+    def heading_path_for_line(self, line_idx: int) -> tuple[tuple[int, str], ...]:
+        """指定行を包含する見出し階層パス [(level, text), ...] を返す。"""
+        enclosing = self.lines[line_idx].enclosing_headings
+        if not enclosing:
+            return ()
+        return self.headings[enclosing[-1]].path
+
+
+# 厳密な行種別正規表現（doc/altodo_spec_compact.md 準拠）
+_TASK_LINE_RE = re.compile(r"^([ ]*)\[([x@w~ ])\](?: (.*)|)$")
+_COMMENT_LINE_RE = re.compile(r"^([ ]*)/// (.*)$")
+_ATX_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^[ ]{0,3}(=+|-+)[ \t]*$")
+_EMPTY_LINE_RE = re.compile(r"^[ \t]*$")
+_FENCE_BODY_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+_PRIORITY_PREFIX_RE = re.compile(r"(!+) ")
+
+# インライン抽出正規表現
+_TAG_RE = re.compile(
+    r'(?<![^ \t])#([a-zA-Z0-9_-]+)(?::(?:"([^"]*)"|([^" \t][^ \t]*)))?(?=$|[ \t])'
+)
+_PERSON_RE = re.compile(r"(?<![^ \t])@([^ \t\[\]][^ \t]*)(?=$|[ \t])")
+
+# #done タイムスタンプ解析用
+_ISO_OFFSET_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)"
+    r"(Z|[+-]\d{2}:?\d{2})$"
+)
+_ISO_NAIVE_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$)"
+)
+_UNIX_TS_RE = re.compile(r"^\d{9,}$")
+
+_DATE_FORMAT_CACHE: dict[str, tuple[re.Pattern[str], list[str], str]] = {}
+
+
+def is_strict_int(value: object) -> bool:
+    """bool を除外して int かどうか判定する。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_date_format(fmt: str) -> None:
+    """日付書式に %Y・%m・%d が各 1 回含まれることを検証する。"""
+    if not isinstance(fmt, str) or not fmt:
+        raise CliUsageError("日付書式が空です。")
+    cleaned = fmt.replace("%%", "")
+    counts = {
+        spec: cleaned.count(spec) for spec in ("%Y", "%m", "%d")
+    }
+    missing = [spec for spec, cnt in counts.items() if cnt == 0]
+    duplicated = [spec for spec, cnt in counts.items() if cnt > 1]
+    if missing or duplicated:
+        raise CliUsageError(
+            f"日付書式 '{fmt}' には %Y・%m・%d を各 1 回ずつ含めてください。"
+        )
+
+
+def compile_date_format_regex(
+    fmt: str,
+) -> tuple[re.Pattern[str], list[str], str]:
+    """日付書式から厳密マッチ正規表現・フィールド出現順・部分パターン文字列を生成する。"""
+    cached = _DATE_FORMAT_CACHE.get(fmt)
+    if cached is not None:
+        return cached
+    validate_date_format(fmt)
+    parts: list[str] = []
+    order: list[str] = []
+    i = 0
+    n = len(fmt)
+    while i < n:
+        if fmt[i] == "%" and i + 1 < n:
+            code = fmt[i + 1]
+            if code == "Y":
+                parts.append(r"(\d{4})")
+                order.append("Y")
+                i += 2
+                continue
+            if code == "m":
+                parts.append(r"(\d{2})")
+                order.append("m")
+                i += 2
+                continue
+            if code == "d":
+                parts.append(r"(\d{2})")
+                order.append("d")
+                i += 2
+                continue
+            if code == "%":
+                parts.append("%")
+                i += 2
+                continue
+        parts.append(re.escape(fmt[i]))
+        i += 1
+    pattern_str = "".join(parts)
+    compiled = re.compile(f"^{pattern_str}$")
+    result = (compiled, order, pattern_str)
+    _DATE_FORMAT_CACHE[fmt] = result
+    return result
+
+
+def _groups_to_date(groups: tuple[str, ...], order: list[str]) -> date | None:
+    """正規表現グループとフィールド順から実在する date を生成する。"""
+    mapping = dict(zip(order, groups))
+    try:
+        return date(int(mapping["Y"]), int(mapping["m"]), int(mapping["d"]))
+    except ValueError:
+        return None
+
+
+def parse_date_with_format(
+    date_str: str, fmt: str = DEFAULT_DATE_FORMAT
+) -> date | None:
+    """指定書式で日付文字列を解析し、実在する暦日なら date を返す。"""
+    compiled, order, _ = compile_date_format_regex(fmt)
+    match = compiled.match(date_str)
+    if not match:
+        return None
+    return _groups_to_date(match.groups(), order)
+
+
+def decode_altodo_bytes(
+    raw: bytes, source_label: str
+) -> tuple[list[str], str, bool]:
+    """UTF-8 バイト列を検証・デコードし (行リスト, 改行コード, 末尾改行有無) を返す。"""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FileOperationError(
+            f"{source_label}: UTF-8 としてデコードできません ({exc.reason})。"
+        ) from exc
+    return split_altodo_text(text, source_label)
+
+
+def split_altodo_text(
+    text: str, source_label: str = "<input>"
+) -> tuple[list[str], str, bool]:
+    """テキストの NUL チェックおよび LF/CRLF のみによる行分割を行う。"""
+    if "\x00" in text:
+        raise FileOperationError(
+            f"{source_label}: NUL 文字 (\\x00) を含むため処理できません。"
+        )
+    if not text:
+        return [], "\n", False
+
+    nl_pos = text.find("\n")
+    if nl_pos > 0 and text[nl_pos - 1] == "\r":
+        newline = "\r\n"
+    else:
+        newline = "\n"
+
+    has_trailing_newline = text.endswith("\n")
+    raw_lines = text.split("\n")
+    if has_trailing_newline:
+        raw_lines.pop()
+    lines = [
+        line[:-1] if line.endswith("\r") else line for line in raw_lines
+    ]
+    return lines, newline, has_trailing_newline
+
+
+def read_altodo_file(path: str) -> tuple[list[str], str, bool]:
+    """ファイルをバイナリ読み込みして UTF-8 / NUL 検証付きで行リストへ変換する。"""
+    try:
+        with open(path, "rb") as fp:
+            raw = fp.read()
+    except OSError as exc:
+        raise FileOperationError(
+            f"{path}: ファイルを読み込めません ({exc.strerror or exc})。"
+        ) from exc
+    return decode_altodo_bytes(raw, path)
+
+
+def mask_inline_code(line: str) -> str:
+    """単一行内の CommonMark インラインコード範囲を同数の半角スペースへ置換する。"""
+    if "`" not in line:
+        return line
+    chars = list(line)
+    n = len(chars)
+    i = 0
+    while i < n:
+        if chars[i] != "`":
+            i += 1
+            continue
+        start = i
+        while i < n and chars[i] == "`":
+            i += 1
+        tick_len = i - start
+        # 同じ長さの閉じバッククォート列を後方から探す
+        j = i
+        close_end = -1
+        while j < n:
+            if chars[j] != "`":
+                j += 1
+                continue
+            run_start = j
+            while j < n and chars[j] == "`":
+                j += 1
+            if j - run_start == tick_len:
+                close_end = j
+                break
+        if close_end != -1:
+            for k in range(start, close_end):
+                chars[k] = " "
+            i = close_end
+    return "".join(chars)
+
+
+def parse_flags(rest: str) -> tuple[bool, int]:
+    """タスク状態マーク直後または /// 直後の本文から (has_star, priority) を抽出する。"""
+    has_star = False
+    priority = 0
+    pos = 0
+    for _ in range(2):
+        if not has_star and rest.startswith("+ ", pos):
+            has_star = True
+            pos += 2
+        elif priority == 0:
+            match = _PRIORITY_PREFIX_RE.match(rest, pos)
+            if match:
+                priority = min(len(match.group(1)), MAX_PRIORITY_LEVEL)
+                pos = match.end()
+            else:
+                break
+        else:
+            break
+    return has_star, priority
+
+
+def extract_tags(line: str) -> list[tuple[str, str | None]]:
+    """行（インラインコード外）から (name, value_or_none) のタグ一覧を抽出する。"""
+    if "#" not in line:
+        return []
+    masked = mask_inline_code(line)
+    tags: list[tuple[str, str | None]] = []
+    for match in _TAG_RE.finditer(masked):
+        name = match.group(1)
+        quoted = match.group(2)
+        unquoted = match.group(3)
+        if quoted is not None:
+            tags.append((name, quoted))
+        elif unquoted is not None:
+            tags.append((name, unquoted))
+        else:
+            tags.append((name, None))
+    return tags
+
+
+def extract_done_tag_value(
+    tags: list[tuple[str, str | None]],
+) -> str | None:
+    """タグ一覧から最初の値付き #done タグの値を返す（大文字小文字区別なし）。"""
+    for name, value in tags:
+        if name.lower() == "done" and value is not None:
+            return value
+    return None
+
+
+def extract_persons(body: str) -> list[str]:
+    """本文（インラインコード外）から @person 名一覧を抽出する。"""
+    if "@" not in body:
+        return []
+    masked = mask_inline_code(body)
+    return [match.group(1) for match in _PERSON_RE.finditer(masked)]
+
+
+def extract_dates(
+    line: str, fmt: str = DEFAULT_DATE_FORMAT
+) -> tuple[date | None, date | None]:
+    """行（インラインコード外）から (開始日, 期日) を抽出する。"""
+    if "->" not in line:
+        return None, None
+    masked = mask_inline_code(line)
+    _, order, date_pat = compile_date_format_regex(fmt)
+    start_re = re.compile(rf"(?:^| ){date_pat} ->(?= |$)")
+    due_re = re.compile(rf"(?:^| )-> {date_pat}(?= |$)")
+
+    start_date: date | None = None
+    for match in start_re.finditer(masked):
+        parsed = _groups_to_date(match.groups(), order)
+        if parsed is not None:
+            start_date = parsed
+            break
+
+    due_date: date | None = None
+    for match in due_re.finditer(masked):
+        parsed = _groups_to_date(match.groups(), order)
+        if parsed is not None:
+            due_date = parsed
+            break
+
+    return start_date, due_date
+
+
+def resolve_done_date(
+    value: str, fmt: str = DEFAULT_DATE_FORMAT
+) -> date | None:
+    """#done タグ値をローカルタイムゾーンの暦日（date）へ解決する。"""
+    if not value:
+        return None
+
+    # (1) オフセット付き ISO 8601 (Z / ±HH:MM / ±HHMM)
+    m_off = _ISO_OFFSET_RE.match(value)
+    if m_off:
+        date_part, time_part, tz_part = m_off.groups()
+        if tz_part == "Z":
+            tz_norm = "+00:00"
+        elif ":" not in tz_part:
+            tz_norm = f"{tz_part[:3]}:{tz_part[3:]}"
+        else:
+            tz_norm = tz_part
+        try:
+            dt = datetime.fromisoformat(f"{date_part}T{time_part}{tz_norm}")
+            return dt.astimezone().date()
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    # (2) オフセットなし ISO 8601 日付または日時
+    m_naive = _ISO_NAIVE_RE.match(value)
+    if m_naive:
+        y, mo, d = int(m_naive.group(1)), int(m_naive.group(2)), int(m_naive.group(3))
+        hh = m_naive.group(4)
+        try:
+            if hh is not None:
+                mi = int(m_naive.group(5))
+                sc = int(m_naive.group(6)) if m_naive.group(6) is not None else 0
+                datetime(y, mo, d, int(hh), mi, sc)
+            return date(y, mo, d)
+        except ValueError:
+            return None
+
+    # (3) 9 桁以上の整数（Unix 時間・秒）
+    if _UNIX_TS_RE.match(value):
+        try:
+            ts = int(value)
+            return datetime.fromtimestamp(ts).astimezone().date()
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    # (4) --date-format フォールバック
+    return parse_date_with_format(value, fmt)
+
+
+def _leading_spaces(line: str) -> int:
+    """行頭の半角スペース数を返す。"""
+    count = 0
+    for ch in line:
+        if ch == " ":
+            count += 1
+        else:
+            break
+    return count
+
+
+def _match_fence_open(text: str) -> tuple[str, int] | None:
+    """フェンス開始行（インデント除去済みテキスト）なら (文字種, 長さ) を返す。"""
+    match = _FENCE_BODY_OPEN_RE.match(text)
+    if not match:
+        return None
+    marker, info = match.groups()
+    char = marker[0]
+    if char == "`" and "`" in info:
+        return None
+    return char, len(marker)
+
+
+def _is_fence_close(text: str, fence_char: str, fence_len: int) -> bool:
+    """インデント除去済みテキストが対応する終了フェンスか判定する。"""
+    if not text.startswith(fence_char * fence_len):
+        return False
+    idx = 0
+    n = len(text)
+    while idx < n and text[idx] == fence_char:
+        idx += 1
+    return text[idx:].strip(" \t") == ""
+
+
+def _is_top_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    """トップレベルの終了フェンス（0〜3 スペース + 同文字種・開始長以上 + 空白のみ）か判定する。"""
+    lead = _leading_spaces(line)
+    if lead > 3:
+        return False
+    return _is_fence_close(line[lead:], fence_char, fence_len)
+
+
+def parse_document(
+    lines: list[str],
+    *,
+    newline: str = "\n",
+    has_trailing_newline: bool = True,
+    date_format: str = DEFAULT_DATE_FORMAT,
+) -> ParsedDocument:
+    """行リストを 1 パス O(N) で解析し ParsedDocument を構築する。"""
+    validate_date_format(date_format)
+    n = len(lines)
+    line_infos: list[LineInfo] = []
+
+    # トップレベルコードブロック状態
+    top_fence: tuple[str, int] | None = None
+
+    # 複数行コメント状態
+    comment_owner_idx: int | None = None
+    comment_indent: int | None = None
+    comment_fence: tuple[str, int] | None = None
+
+    # 1 パス目: 行種別・複数行コメント範囲・コードブロック判定
+    for idx, raw in enumerate(lines):
+        lead = _leading_spaces(raw)
+
+        # トップレベルフェンス継続中
+        if top_fence is not None:
+            if _is_top_fence_close(raw, top_fence[0], top_fence[1]):
+                top_fence = None
+            line_infos.append(
+                LineInfo(line_idx=idx, raw=raw, kind=LineKind.CODE_BLOCK, indent=lead)
+            )
+            comment_owner_idx = None
+            comment_indent = None
+            comment_fence = None
+            continue
+
+        # 複数行コメント内コードブロック継続中
+        if comment_fence is not None and comment_indent is not None:
+            info = LineInfo(
+                line_idx=idx,
+                raw=raw,
+                kind=LineKind.MULTILINE_COMMENT,
+                indent=lead,
+                body=raw,
+                in_comment_fence=True,
+            )
+            if lead == comment_indent and _is_fence_close(
+                raw[comment_indent:], comment_fence[0], comment_fence[1]
+            ):
+                comment_fence = None
+            line_infos.append(info)
+            if comment_owner_idx is not None:
+                owner = line_infos[comment_owner_idx]
+                if owner.multiline_comment_range is None:
+                    owner.multiline_comment_range = (idx, idx)
+                else:
+                    owner.multiline_comment_range = (
+                        owner.multiline_comment_range[0],
+                        idx,
+                    )
+            continue
+
+        # トップレベルフェンス開始チェック（0〜3 スペース）
+        if lead <= 3:
+            opened = _match_fence_open(raw[lead:])
+            if opened is not None:
+                top_fence = opened
+                comment_owner_idx = None
+                comment_indent = None
+                comment_fence = None
+                line_infos.append(
+                    LineInfo(
+                        line_idx=idx,
+                        raw=raw,
+                        kind=LineKind.CODE_BLOCK,
+                        indent=lead,
+                    )
+                )
+                continue
+
+        # タスク行・1 行コメント行判定（複数行コメントより優先してタスク/コメント開始を識別）
+        m_task = _TASK_LINE_RE.match(raw)
+        if m_task is not None:
+            indent_str, state_char, rest = m_task.groups()
+            task_indent = len(indent_str)
+            body = rest if rest is not None else ""
+            has_star, priority = parse_flags(body)
+            line_infos.append(
+                LineInfo(
+                    line_idx=idx,
+                    raw=raw,
+                    kind=LineKind.TASK,
+                    indent=task_indent,
+                    state=STATE_CHAR_TO_STATE[state_char],
+                    body=body,
+                    has_star=has_star,
+                    priority=priority,
+                )
+            )
+            comment_owner_idx = idx
+            comment_indent = task_indent + INDENT_SIZE
+            comment_fence = None
+            continue
+
+        m_comment = _COMMENT_LINE_RE.match(raw)
+        if m_comment is not None:
+            indent_str, body = m_comment.groups()
+            comm_indent = len(indent_str)
+            has_star, priority = parse_flags(body)
+            line_infos.append(
+                LineInfo(
+                    line_idx=idx,
+                    raw=raw,
+                    kind=LineKind.COMMENT,
+                    indent=comm_indent,
+                    body=body,
+                    has_star=has_star,
+                    priority=priority,
+                )
+            )
+            comment_owner_idx = idx
+            comment_indent = comm_indent + INDENT_SIZE
+            comment_fence = None
+            continue
+
+        # 複数行コメント判定（インデント M の非タスク・非 /// 行、M スペースのみ行を含む）
+        if (
+            comment_indent is not None
+            and len(raw) >= comment_indent
+            and lead == comment_indent
+            and (len(raw) == comment_indent or raw[comment_indent] != "\t")
+        ):
+            opened_inner = _match_fence_open(raw[comment_indent:])
+            in_fence = opened_inner is not None
+            if opened_inner is not None:
+                comment_fence = opened_inner
+            line_infos.append(
+                LineInfo(
+                    line_idx=idx,
+                    raw=raw,
+                    kind=LineKind.MULTILINE_COMMENT,
+                    indent=lead,
+                    body=raw,
+                    in_comment_fence=in_fence,
+                )
+            )
+            if comment_owner_idx is not None:
+                owner = line_infos[comment_owner_idx]
+                if owner.multiline_comment_range is None:
+                    owner.multiline_comment_range = (idx, idx)
+                else:
+                    owner.multiline_comment_range = (
+                        owner.multiline_comment_range[0],
+                        idx,
+                    )
+            continue
+
+        # 複数行コメント終了
+        comment_owner_idx = None
+        comment_indent = None
+        comment_fence = None
+
+        # ATX 見出し判定
+        m_atx = _ATX_HEADING_RE.match(raw)
+        if m_atx is not None:
+            line_infos.append(
+                LineInfo(
+                    line_idx=idx,
+                    raw=raw,
+                    kind=LineKind.HEADING,
+                    indent=lead,
+                    body=m_atx.group(2).strip(),
+                )
+            )
+            continue
+
+        # 空行判定
+        if _EMPTY_LINE_RE.match(raw):
+            line_infos.append(
+                LineInfo(line_idx=idx, raw=raw, kind=LineKind.EMPTY, indent=lead)
+            )
+            continue
+
+        # その他（Setext 見出し候補を含む）
+        line_infos.append(
+            LineInfo(
+                line_idx=idx, raw=raw, kind=LineKind.OTHER, indent=lead, body=raw
+            )
+        )
+
+    # Setext 見出し検出（OTHER 行の直後に =+ または -+ のみの行が続く場合）
+    setext_levels: dict[int, int] = {}
+    idx = 0
+    while idx + 1 < n:
+        cur = line_infos[idx]
+        nxt = line_infos[idx + 1]
+        if (
+            cur.kind == LineKind.OTHER
+            and nxt.kind == LineKind.OTHER
+            and _SETEXT_UNDERLINE_RE.match(nxt.raw)
+        ):
+            m_ul = _SETEXT_UNDERLINE_RE.match(nxt.raw)
+            assert m_ul is not None
+            cur.kind = LineKind.HEADING
+            cur.body = cur.raw.strip()
+            nxt.kind = LineKind.SETEXT_UNDERLINE
+            setext_levels[idx] = 1 if m_ul.group(1)[0] == "=" else 2
+            idx += 2
+            continue
+        idx += 1
+
+    # 見出しリスト・範囲・階層パス構築（スタックによる O(N) 走査）
+    raw_headings: list[dict[str, object]] = []
+    heading_stack: list[int] = []  # raw_headings のインデックスのスタック
+
+    for info in line_infos:
+        if info.kind == LineKind.HEADING:
+            if info.line_idx in setext_levels:
+                level = setext_levels[info.line_idx]
+                is_setext = True
+                underline_idx: int | None = info.line_idx + 1
+                content_start = info.line_idx + 2
+                text = info.body
+            else:
+                m_atx = _ATX_HEADING_RE.match(info.raw)
+                assert m_atx is not None
+                level = len(m_atx.group(1))
+                is_setext = False
+                underline_idx = None
+                content_start = info.line_idx + 1
+                text = m_atx.group(2).strip()
+
+            # 直前の任意見出しの direct_end を確定
+            if raw_headings:
+                raw_headings[-1]["direct_end"] = info.line_idx - 1
+
+            # 同レベル以上の見出しをスタックからポップし section_end を確定
+            while heading_stack and int(raw_headings[heading_stack[-1]]["level"]) >= level:
+                popped = heading_stack.pop()
+                raw_headings[popped]["section_end"] = info.line_idx - 1
+
+            parent_path: tuple[tuple[int, str], ...] = (
+                raw_headings[heading_stack[-1]]["path"]  # type: ignore[assignment]
+                if heading_stack
+                else ()
+            )
+            h_idx = len(raw_headings)
+            raw_headings.append(
+                {
+                    "index": h_idx,
+                    "line_idx": info.line_idx,
+                    "underline_idx": underline_idx,
+                    "level": level,
+                    "text": text,
+                    "is_setext": is_setext,
+                    "content_start": content_start,
+                    "section_end": n - 1,
+                    "direct_end": n - 1,
+                    "path": parent_path + ((level, text),),
+                }
+            )
+            info.heading_idx = h_idx
+            # 見出し行自身は親見出しに包含される（自身は含まない）
+            info.enclosing_headings = tuple(heading_stack)
+            heading_stack.append(h_idx)
+        elif info.kind == LineKind.SETEXT_UNDERLINE:
+            # 下線行は対応する Setext 見出しと同じ包含見出し（親まで）
+            info.enclosing_headings = (
+                tuple(heading_stack[:-1]) if heading_stack else ()
+            )
+        else:
+            info.enclosing_headings = tuple(heading_stack)
+
+    headings = [
+        HeadingInfo(
+            index=int(h["index"]),  # type: ignore[arg-type]
+            line_idx=int(h["line_idx"]),  # type: ignore[arg-type]
+            underline_idx=h["underline_idx"],  # type: ignore[arg-type]
+            level=int(h["level"]),  # type: ignore[arg-type]
+            text=str(h["text"]),
+            is_setext=bool(h["is_setext"]),
+            content_start=int(h["content_start"]),  # type: ignore[arg-type]
+            section_end=int(h["section_end"]),  # type: ignore[arg-type]
+            direct_end=int(h["direct_end"]),  # type: ignore[arg-type]
+            path=h["path"],  # type: ignore[arg-type]
+        )
+        for h in raw_headings
+    ]
+
+    # 親子タスク・ルート親タスク索引構築（見出しでリセット、O(N)）
+    task_stack: list[tuple[int, int]] = []  # (indent, line_idx)
+    current_root: int | None = None
+    for info in line_infos:
+        if info.kind in (LineKind.HEADING, LineKind.SETEXT_UNDERLINE):
+            task_stack.clear()
+            current_root = None
+            continue
+        if info.kind == LineKind.TASK:
+            while task_stack and task_stack[-1][0] >= info.indent:
+                task_stack.pop()
+            info.parent_task_idx = task_stack[-1][1] if task_stack else None
+            info.root_task_idx = current_root if info.indent > 0 else None
+            task_stack.append((info.indent, info.line_idx))
+            if info.indent == 0:
+                current_root = info.line_idx
+        elif info.kind in (LineKind.COMMENT, LineKind.MULTILINE_COMMENT):
+            # 直近のインデント浅タスクを親とする（スタックは変更しない）
+            parent_idx: int | None = None
+            for t_indent, t_idx in reversed(task_stack):
+                if t_indent < info.indent:
+                    parent_idx = t_idx
+                    break
+            info.parent_task_idx = parent_idx
+            info.root_task_idx = current_root if info.indent > 0 else None
+
+    return ParsedDocument(
+        lines=line_infos,
+        headings=headings,
+        newline=newline,
+        has_trailing_newline=has_trailing_newline,
+        date_format=date_format,
+    )
+
+
+# ============================================================================
+# Section 4: DSL Compiler & Display Context
+# レガシー・括弧付き論理式コンパイラ、CLI 条件合成、表示コンテキスト計算。
+# ============================================================================
+
+
+LinePredicate = Callable[[ParsedDocument, int], bool]
+
+
+@dataclass(frozen=True)
+class FilterConfig:
+    """DSL コンパイルおよび評価に用いる設定。"""
+
+    today: date
+    date_format: str = DEFAULT_DATE_FORMAT
+    week_start: int = DEFAULT_WEEK_START
+    case_sensitive: bool = False
+
+
+_NON_NEG_INT_RE = re.compile(r"^[0-9]+$")
+_PRIORITY_SPEC_RE = re.compile(r"^(>=|<=|>|<|=)?([123])$")
+_TAG_KEY_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_NUMERIC_OPS = frozenset({">", "<", "=", ">=", "<="})
+_INVALID_OP_CANDIDATES = frozenset({"!=", "==", "<>", "~="})
+
+
+def _parse_non_neg_int(raw: str, label: str) -> int:
+    """0 以上の厳密な ASCII 整数を解析する。"""
+    if not _NON_NEG_INT_RE.match(raw):
+        raise DslSyntaxError(f"{label} には 0 以上の整数を指定してください: '{raw}'")
+    return int(raw)
+
+
+def _compile_regex(pattern: str, *, case_sensitive: bool) -> re.Pattern[str]:
+    """正規表現をコンパイルし、不正な場合は DslSyntaxError を送出する。"""
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        return re.compile(pattern, flags)
+    except re.error as exc:
+        raise DslSyntaxError(
+            f"不正な正規表現です '{pattern}': {exc}"
+        ) from exc
+
+
+def _days_to_week_end(today: date, week_start: int) -> int:
+    """today から今週最終日までの日数（0..6）を返す。"""
+    # Python weekday(): 月=0..日=6 → 日=0..土=6 へ変換
+    today_wday = (today.weekday() + 1) % 7
+    return ((week_start + 6) - today_wday) % 7
+
+
+def _days_to_month_end(today: date) -> int:
+    """today から今月末日までの日数を返す。"""
+    last_day = calendar.monthrange(today.year, today.month)[1]
+    return last_day - today.day
+
+
+def _compile_date_condition(
+    kind: str, cond_str: str, config: FilterConfig
+) -> Callable[[date], bool]:
+    """due-date / start-date / done-date の条件文字列を日付述語へコンパイルする。"""
+    if not cond_str:
+        raise DslSyntaxError(f"{kind}-date の条件が空です。")
+    validate_date_format(config.date_format)
+
+    today = config.today
+    week_end = _days_to_week_end(today, config.week_start)
+    month_end = _days_to_month_end(today)
+
+    if kind == "due" and cond_str == "overdue":
+        return lambda target: (target - today).days < 0
+    if kind in ("start", "done") and cond_str == "passed":
+        return lambda target: (target - today).days < 0
+    if kind == "start" and cond_str == "not-yet":
+        return lambda target: (target - today).days > 0
+    if cond_str == "today":
+        return lambda target: (target - today).days == 0
+    if cond_str == "tomorrow":
+        return lambda target: (target - today).days == 1
+    if cond_str == "this-week":
+        return lambda target: 0 <= (target - today).days <= week_end
+    if cond_str == "this-month":
+        return lambda target: 0 <= (target - today).days <= month_end
+
+    if cond_str.startswith("before:"):
+        date_str = cond_str[len("before:") :]
+        limit = parse_date_with_format(date_str, config.date_format)
+        if limit is None:
+            raise DslSyntaxError(
+                f"{kind}-date:before の日付が不正です: '{date_str}'"
+            )
+        return lambda target, lim=limit: target < lim
+
+    if cond_str.startswith("after:"):
+        date_str = cond_str[len("after:") :]
+        limit = parse_date_with_format(date_str, config.date_format)
+        if limit is None:
+            raise DslSyntaxError(
+                f"{kind}-date:after の日付が不正です: '{date_str}'"
+            )
+        return lambda target, lim=limit: target > lim
+
+    if cond_str.startswith("between:"):
+        rest = cond_str[len("between:") :]
+        parts = rest.split(":")
+        if len(parts) != 2:
+            raise DslSyntaxError(
+                f"{kind}-date:between の書式が不正です: '{cond_str}'"
+            )
+        start_d = parse_date_with_format(parts[0], config.date_format)
+        end_d = parse_date_with_format(parts[1], config.date_format)
+        if start_d is None or end_d is None:
+            raise DslSyntaxError(
+                f"{kind}-date:between の日付が不正です: '{cond_str}'"
+            )
+        if start_d > end_d:
+            raise DslSyntaxError(
+                f"{kind}-date:between の開始日が終了日より後です: "
+                f"'{parts[0]}' > '{parts[1]}'"
+            )
+        return lambda target, s=start_d, e=end_d: s <= target <= e
+
+    if cond_str.startswith("within:"):
+        n_str = cond_str[len("within:") :]
+        days = _parse_non_neg_int(n_str, f"{kind}-date:within")
+        return lambda target, d=days: 0 <= (target - today).days <= d
+
+    if cond_str.startswith("past:"):
+        n_str = cond_str[len("past:") :]
+        days = _parse_non_neg_int(n_str, f"{kind}-date:past")
+        return lambda target, d=days: (today - target).days >= d
+
+    exact = parse_date_with_format(cond_str, config.date_format)
+    if exact is not None:
+        return lambda target, ex=exact: target == ex
+
+    raise DslSyntaxError(f"{kind}-date の条件が不正です: '{cond_str}'")
+
+
+def _split_multi_values(arg: str, label: str) -> list[str]:
+    """カンマまたは縦棒区切りの複数値を分割・検証する。"""
+    if not arg.strip():
+        raise DslSyntaxError(f"{label} の値が空です。")
+    sep = "|" if "|" in arg else ","
+    raw_items = [item.strip() for item in arg.split(sep)]
+    if any(not item for item in raw_items):
+        raise DslSyntaxError(f"{label} に空の値が含まれています: '{arg}'")
+    return raw_items
+
+
+def _line_has_tag(doc: ParsedDocument, line_idx: int, spec: str) -> bool:
+    """行が指定タグ（NAME または NAME:VALUE）を持つか判定する。"""
+    tags = doc.line_tags(line_idx)
+    if not tags:
+        return False
+    if ":" in spec:
+        want_name, want_val = spec.split(":", 1)
+        want_name_l = want_name.lower()
+        for name, val in tags:
+            if name.lower() == want_name_l and val == want_val:
+                return True
+        return False
+    want_name_l = spec.lower()
+    return any(name.lower() == want_name_l for name, _ in tags)
+
+
+def _line_has_person(doc: ParsedDocument, line_idx: int, person: str) -> bool:
+    """行が指定担当者を持つか判定する（大文字小文字区別なし）。"""
+    want = person.lower()
+    return any(p.lower() == want for p in doc.line_persons(line_idx))
+
+
+def _compile_simple_pattern(name: str) -> LinePredicate:
+    """単純パターン（14 種）を述語へコンパイルする。"""
+    if name in STATE_NAME_TO_STATE:
+        want_state = STATE_NAME_TO_STATE[name]
+        return (
+            lambda doc, idx, st=want_state: doc.lines[idx].kind == LineKind.TASK
+            and doc.lines[idx].state == st
+        )
+    if name == "priority":
+        return (
+            lambda doc, idx: doc.lines[idx].kind
+            in (LineKind.TASK, LineKind.COMMENT)
+            and doc.lines[idx].priority > 0
+        )
+    if name == "star":
+        return (
+            lambda doc, idx: doc.lines[idx].kind
+            in (LineKind.TASK, LineKind.COMMENT)
+            and doc.lines[idx].has_star
+        )
+    if name == "has-multiline-comment":
+        return (
+            lambda doc, idx: doc.lines[idx].multiline_comment_range is not None
+        )
+    if name == "task":
+        return lambda doc, idx: doc.lines[idx].kind == LineKind.TASK
+    if name == "comment":
+        return lambda doc, idx: doc.lines[idx].kind == LineKind.COMMENT
+    if name == "multiline-comment":
+        return lambda doc, idx: doc.lines[idx].kind == LineKind.MULTILINE_COMMENT
+    if name == "heading":
+        return lambda doc, idx: doc.lines[idx].kind == LineKind.HEADING
+    if name == "empty-line":
+        return lambda doc, idx: doc.lines[idx].kind == LineKind.EMPTY
+    if name == "any-line":
+        return lambda _doc, _idx: True
+    raise DslSyntaxError(f"未知のパターンです: '{name}'")
+
+
+def _compare_numeric(actual: float, op: str, target: float) -> bool:
+    """有限数値同士の比較を行う。"""
+    if op == ">":
+        return actual > target
+    if op == "<":
+        return actual < target
+    if op == "=":
+        return actual == target
+    if op == ">=":
+        return actual >= target
+    return actual <= target
+
+
+def _compile_tag_value(arg: str) -> LinePredicate:
+    """tag-value:KEY SPEC をコンパイルする。"""
+    if " " not in arg:
+        raise DslSyntaxError(
+            f"tag-value は 'KEY SPEC' の形式で指定してください: '{arg}'"
+        )
+    key, spec = arg.split(" ", 1)
+    if not _TAG_KEY_RE.match(key):
+        raise DslSyntaxError(f"tag-value のキー名が不正です: '{key}'")
+    if not spec:
+        raise DslSyntaxError(f"tag-value の条件が空です: '{arg}'")
+    key_lower = key.lower()
+
+    if spec.startswith("(") and spec.endswith(")"):
+        inner = spec[1:-1].strip()
+        if not inner:
+            raise DslSyntaxError(f"tag-value の括弧内が空です: '{arg}'")
+        tokens = inner.split()
+        if len(tokens) == 2 and (
+            tokens[0] in _NUMERIC_OPS or tokens[0] in _INVALID_OP_CANDIDATES
+        ):
+            op, num_str = tokens[0], tokens[1]
+            if op not in _NUMERIC_OPS:
+                raise DslSyntaxError(
+                    f"tag-value の比較演算子が不正です: '{op}'"
+                )
+            try:
+                threshold = float(num_str)
+            except ValueError as exc:
+                raise DslSyntaxError(
+                    f"tag-value の比較数値が不正です: '{num_str}'"
+                ) from exc
+            if not math.isfinite(threshold):
+                raise DslSyntaxError(
+                    f"tag-value の比較数値には有限値を指定してください: '{num_str}'"
+                )
+
+            def _pred_num(
+                doc: ParsedDocument,
+                idx: int,
+                k: str = key_lower,
+                o: str = op,
+                th: float = threshold,
+            ) -> bool:
+                for name, val in doc.line_tags(idx):
+                    if name.lower() == k and val is not None:
+                        try:
+                            num = float(val)
+                        except ValueError:
+                            continue
+                        if math.isfinite(num) and _compare_numeric(num, o, th):
+                            return True
+                return False
+
+            return _pred_num
+
+        allowed = frozenset(tokens)
+
+        def _pred_or(
+            doc: ParsedDocument,
+            idx: int,
+            k: str = key_lower,
+            vals: frozenset[str] = allowed,
+        ) -> bool:
+            for name, val in doc.line_tags(idx):
+                if name.lower() == k and val is not None and val in vals:
+                    return True
+            return False
+
+        return _pred_or
+
+    def _pred_exact(
+        doc: ParsedDocument,
+        idx: int,
+        k: str = key_lower,
+        expected: str = spec,
+    ) -> bool:
+        for name, val in doc.line_tags(idx):
+            if name.lower() == k and val is not None and val == expected:
+                return True
+        return False
+
+    return _pred_exact
+
+
+def _compile_arg_pattern(
+    kind: str, arg: str, config: FilterConfig
+) -> LinePredicate:
+    """引数付きパターン（19 種）を述語へコンパイルする。"""
+    if kind not in ARG_PATTERNS:
+        raise DslSyntaxError(f"未知のパターン種類です: '{kind}'")
+
+    if kind == "tag":
+        clean = arg.lstrip("#")
+        if not clean:
+            raise DslSyntaxError("tag の値が空です。")
+        return lambda doc, idx, t=clean: _line_has_tag(doc, idx, t)
+
+    if kind == "person":
+        clean = arg.lstrip("@")
+        if not clean:
+            raise DslSyntaxError("person の値が空です。")
+        return lambda doc, idx, p=clean: _line_has_person(doc, idx, p)
+
+    if kind == "priority":
+        match = _PRIORITY_SPEC_RE.match(arg)
+        if not match:
+            raise DslSyntaxError(
+                f"priority の指定が不正です（1〜3 または >/<=/=/等 + 1〜3）: '{arg}'"
+            )
+        op = match.group(1) or "="
+        level = int(match.group(2))
+        return (
+            lambda doc, idx, o=op, lv=level: doc.lines[idx].kind
+            in (LineKind.TASK, LineKind.COMMENT)
+            and doc.lines[idx].priority > 0
+            and _compare_numeric(float(doc.lines[idx].priority), o, float(lv))
+        )
+
+    if kind == "text":
+        if not arg:
+            raise DslSyntaxError("text の文字列が空です。")
+        if config.case_sensitive:
+            return (
+                lambda doc, idx, needle=arg: doc.lines[idx].kind
+                in (LineKind.TASK, LineKind.COMMENT)
+                and needle in doc.lines[idx].raw
+            )
+        needle_l = arg.lower()
+        return (
+            lambda doc, idx, nl=needle_l: doc.lines[idx].kind
+            in (LineKind.TASK, LineKind.COMMENT)
+            and nl in doc.lines[idx].raw.lower()
+        )
+
+    if kind == "regexp":
+        if not arg:
+            raise DslSyntaxError("regexp のパターンが空です。")
+        regex = _compile_regex(arg, case_sensitive=config.case_sensitive)
+        return (
+            lambda doc, idx, rx=regex: doc.lines[idx].kind
+            in (LineKind.TASK, LineKind.COMMENT)
+            and rx.search(doc.lines[idx].raw) is not None
+        )
+
+    if kind == "level":
+        want_level = _parse_non_neg_int(arg, "level")
+        return (
+            lambda doc, idx, lv=want_level: (
+                doc.lines[idx].indent // INDENT_SIZE
+            )
+            == lv
+        )
+
+    if kind == "heading":
+        if not arg:
+            raise DslSyntaxError("heading の正規表現が空です。")
+        regex = _compile_regex(arg, case_sensitive=config.case_sensitive)
+        cache_doc_id: list[int | None] = [None]
+        matched_set: list[frozenset[int]] = [frozenset()]
+
+        def _pred_heading(doc: ParsedDocument, idx: int) -> bool:
+            doc_id = id(doc)
+            if cache_doc_id[0] != doc_id:
+                cache_doc_id[0] = doc_id
+                matched_set[0] = frozenset(
+                    h.index for h in doc.headings if regex.search(h.text)
+                )
+            info = doc.lines[idx]
+            if info.kind not in (
+                LineKind.TASK,
+                LineKind.COMMENT,
+                LineKind.MULTILINE_COMMENT,
+            ):
+                return False
+            mset = matched_set[0]
+            return any(h_idx in mset for h_idx in info.enclosing_headings)
+
+        return _pred_heading
+
+    if kind == "due-date":
+        date_pred = _compile_date_condition("due", arg, config)
+
+        def _pred_due(doc: ParsedDocument, idx: int) -> bool:
+            _, due_d = doc.line_dates(idx)
+            return due_d is not None and date_pred(due_d)
+
+        return _pred_due
+
+    if kind == "start-date":
+        date_pred = _compile_date_condition("start", arg, config)
+
+        def _pred_start(doc: ParsedDocument, idx: int) -> bool:
+            start_d, _ = doc.line_dates(idx)
+            return start_d is not None and date_pred(start_d)
+
+        return _pred_start
+
+    if kind == "done-date":
+        date_pred = _compile_date_condition("done", arg, config)
+
+        def _pred_done(doc: ParsedDocument, idx: int) -> bool:
+            done_d = doc.line_done_date(idx)
+            return done_d is not None and date_pred(done_d)
+
+        return _pred_done
+
+    if kind == "tag-value":
+        return _compile_tag_value(arg)
+
+    if kind == "state-any":
+        values = _split_multi_values(arg, "state-any")
+        states: set[TaskState] = set()
+        for val in values:
+            if val not in STATE_NAME_TO_STATE:
+                raise DslSyntaxError(f"state-any に未知の状態です: '{val}'")
+            states.add(STATE_NAME_TO_STATE[val])
+        frozen_states = frozenset(states)
+        return (
+            lambda doc, idx, sts=frozen_states: doc.lines[idx].kind
+            == LineKind.TASK
+            and doc.lines[idx].state in sts
+        )
+
+    if kind == "has-any-flag":
+        values = _split_multi_values(arg, "has-any-flag")
+        for val in values:
+            if val not in VALID_FLAG_NAMES:
+                raise DslSyntaxError(
+                    f"has-any-flag に未知のフラグです: '{val}'"
+                )
+        want_star = "star" in values
+        want_prio = "priority" in values
+        return (
+            lambda doc, idx, ws=want_star, wp=want_prio: doc.lines[idx].kind
+            in (LineKind.TASK, LineKind.COMMENT)
+            and (
+                (ws and doc.lines[idx].has_star)
+                or (wp and doc.lines[idx].priority > 0)
+            )
+        )
+
+    if kind == "has-any-tag":
+        values = [v.lstrip("#") for v in _split_multi_values(arg, "has-any-tag")]
+        if any(not v for v in values):
+            raise DslSyntaxError(f"has-any-tag に空のタグがあります: '{arg}'")
+        return lambda doc, idx, vs=tuple(values): any(
+            _line_has_tag(doc, idx, v) for v in vs
+        )
+
+    if kind == "has-all-tags":
+        values = [
+            v.lstrip("#") for v in _split_multi_values(arg, "has-all-tags")
+        ]
+        if any(not v for v in values):
+            raise DslSyntaxError(f"has-all-tags に空のタグがあります: '{arg}'")
+        return lambda doc, idx, vs=tuple(values): all(
+            _line_has_tag(doc, idx, v) for v in vs
+        )
+
+    if kind == "has-any-person":
+        values = [
+            v.lstrip("@") for v in _split_multi_values(arg, "has-any-person")
+        ]
+        if any(not v for v in values):
+            raise DslSyntaxError(
+                f"has-any-person に空の担当者があります: '{arg}'"
+            )
+        return lambda doc, idx, vs=tuple(values): any(
+            _line_has_person(doc, idx, v) for v in vs
+        )
+
+    if kind == "parent-task-regexp":
+        if not arg:
+            raise DslSyntaxError("parent-task-regexp の正規表現が空です。")
+        regex = _compile_regex(arg, case_sensitive=config.case_sensitive)
+
+        def _pred_parent(doc: ParsedDocument, idx: int) -> bool:
+            info = doc.lines[idx]
+            if info.kind == LineKind.TASK and regex.search(info.raw):
+                return True
+            if info.parent_task_idx is not None:
+                return regex.search(doc.lines[info.parent_task_idx].raw) is not None
+            return False
+
+        return _pred_parent
+
+    if kind == "root-task-regexp":
+        if not arg:
+            raise DslSyntaxError("root-task-regexp の正規表現が空です。")
+        regex = _compile_regex(arg, case_sensitive=config.case_sensitive)
+
+        def _pred_root(doc: ParsedDocument, idx: int) -> bool:
+            info = doc.lines[idx]
+            if (
+                info.kind == LineKind.TASK
+                and info.indent == 0
+                and regex.search(info.raw)
+            ):
+                return True
+            if info.root_task_idx is not None:
+                return regex.search(doc.lines[info.root_task_idx].raw) is not None
+            return False
+
+        return _pred_root
+
+    if kind == "multiline-comment-contains":
+        if not arg:
+            raise DslSyntaxError(
+                "multiline-comment-contains の正規表現が空です。"
+            )
+        regex = _compile_regex(arg, case_sensitive=config.case_sensitive)
+
+        def _pred_mlc(doc: ParsedDocument, idx: int) -> bool:
+            rng = doc.lines[idx].multiline_comment_range
+            if rng is None:
+                return False
+            start_i, end_i = rng
+            for k in range(start_i, end_i + 1):
+                if regex.search(doc.lines[k].raw):
+                    return True
+            return False
+
+        return _pred_mlc
+
+    raise DslSyntaxError(f"未知のパターン種類です: '{kind}'")
+
+
+def _starts_with_legacy_logic(s: str) -> str | None:
+    """文字列がレガシー論理演算子（and:/or:/not:）で始まる場合、その演算子名を返す。"""
+    for op in ("and:", "or:", "not:"):
+        if s.startswith(op):
+            return op[:-1]
+    return None
+
+
+def split_legacy_logic_args(args_str: str) -> list[str]:
+    """altodo--split-logic-args 互換でレガシー論理演算の引数をカンマ分割する。"""
+    if not args_str:
+        raise DslSyntaxError("論理演算の引数が空です。")
+    result: list[str] = []
+    current_start = 0
+    depth = 0
+    i = 0
+    n = len(args_str)
+    while i < n:
+        ch = args_str[i]
+        if ch == ",":
+            if depth == 0:
+                part = args_str[current_start:i].strip()
+                if not part:
+                    raise DslSyntaxError(
+                        f"論理演算に空のオペランドがあります: '{args_str}'"
+                    )
+                result.append(part)
+                current_start = i + 1
+            elif depth == 1:
+                rest = args_str[i + 1 :].lstrip(" \t")
+                if _starts_with_legacy_logic(rest) is not None:
+                    part = args_str[current_start:i].strip()
+                    if not part:
+                        raise DslSyntaxError(
+                            f"論理演算に空のオペランドがあります: '{args_str}'"
+                        )
+                    result.append(part)
+                    current_start = i + 1
+                    depth = 0
+            i += 1
+            continue
+
+        # 現在の区切り先頭から見たネスト論理演算子を検出（i == 0 は current_start == 0 のため左辺で真）
+        if i == current_start or args_str[i - 1] in (",", " ", "\t"):
+            if _starts_with_legacy_logic(args_str[i:]) is not None:
+                depth += 1
+        i += 1
+
+    last = args_str[current_start:].strip()
+    if not last:
+        raise DslSyntaxError(
+            f"論理演算に空のオペランドがあります: '{args_str}'"
+        )
+    result.append(last)
+    return result
+
+
+# ========================================
+# 括弧付き論理式構文の自動判別・字句解析・構文解析
+# ========================================
+
+_WORD_LOGIC_RE = re.compile(r"(?:^|[ \t(])(?:and|or)(?:$|[ \t)])")
+
+
+def _has_quoted_arg_followed_by_expr(pattern: str, colon_pos: int) -> bool:
+    """SPACE_ARG_PATTERN:"..." の直後に論理演算子や括弧が続くか判定する。"""
+    if colon_pos + 1 >= len(pattern) or pattern[colon_pos + 1] != '"':
+        return False
+    i = colon_pos + 2
+    n = len(pattern)
+    closed = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            closed = True
+            i += 1
+            break
+        i += 1
+    if not closed:
+        # 未閉引用符の後に論理演算子らしき語があるなら式として検出しエラーにする
+        return _WORD_LOGIC_RE.search(pattern[colon_pos + 2 :]) is not None
+    tail = pattern[i:].lstrip(" \t")
+    if not tail:
+        return True  # 単一のクォート引数付きアトムも式パーサでデクォートさせる
+    return (
+        tail.startswith(("and ", "or ", "and(", "or(", ")"))
+        or tail in ("and", "or")
+        or _WORD_LOGIC_RE.search(tail) is not None
+    )
+
+
+def is_expression_syntax(pattern: str) -> bool:
+    """仕様 3.5.2 の規則で括弧付き論理式構文として解析すべきか自動判別する。"""
+    if _starts_with_legacy_logic(pattern) is not None:
+        return False
+    if pattern.startswith("(") or pattern.startswith("not ") or pattern.startswith("not("):
+        return True
+    colon_pos = pattern.find(":")
+    if colon_pos != -1:
+        head = pattern[:colon_pos]
+        if head in SPACE_ARG_PATTERNS:
+            return _has_quoted_arg_followed_by_expr(pattern, colon_pos)
+    if "(" in pattern or ")" in pattern:
+        return True
+    if _WORD_LOGIC_RE.search(pattern):
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class _Token:
+    kind: str  # "LPAREN", "RPAREN", "AND", "OR", "NOT", "ATOM"
+    value: str
+    is_quoted_atom: bool = False
+
+
+def _tokenize_expression(expr: str) -> list[_Token]:
+    """括弧付き論理式をトークン列へ分解する。"""
+    tokens: list[_Token] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in (" ", "\t"):
+            i += 1
+            continue
+        if ch == "(":
+            tokens.append(_Token("LPAREN", "("))
+            i += 1
+            continue
+        if ch == ")":
+            tokens.append(_Token("RPAREN", ")"))
+            i += 1
+            continue
+        if ch == '"':
+            raise DslSyntaxError(
+                f"パターン種別の前に引用符は置けません: '{expr}'"
+            )
+
+        # アトムまたはキーワードを読み取る
+        start = i
+        while i < n and expr[i] not in (" ", "\t", "(", ")", ":"):
+            if expr[i] == '"':
+                raise DslSyntaxError(
+                    f"不正な位置に引用符があります: '{expr}'"
+                )
+            i += 1
+
+        if i < n and expr[i] == ":":
+            prefix = expr[start:i]
+            i += 1  # skip ':'
+            if i < n and expr[i] == '"':
+                # クォート引数（\" と \\ をデコード）
+                i += 1  # skip opening '"'
+                buf: list[str] = []
+                closed = False
+                while i < n:
+                    c = expr[i]
+                    if c == "\\":
+                        if i + 1 >= n:
+                            raise DslSyntaxError(
+                                f"末尾に不完全なエスケープがあります: '{expr}'"
+                            )
+                        nxt = expr[i + 1]
+                        if nxt in ('"', "\\"):
+                            buf.append(nxt)
+                            i += 2
+                            continue
+                        raise DslSyntaxError(
+                            f"サポートされないエスケープ '\\{nxt}' です: '{expr}'"
+                        )
+                    if c == '"':
+                        closed = True
+                        i += 1
+                        break
+                    buf.append(c)
+                    i += 1
+                if not closed:
+                    raise DslSyntaxError(
+                        f"閉じられていない引用符があります: '{expr}'"
+                    )
+                if i < n and expr[i] not in (" ", "\t", ")"):
+                    raise DslSyntaxError(
+                        f"閉じ引用符の直後に不正な文字があります: '{expr}'"
+                    )
+                tokens.append(
+                    _Token("ATOM", f"{prefix}:{''.join(buf)}", is_quoted_atom=True)
+                )
+                continue
+
+            # 非クォート引数（空白または括弧まで）
+            arg_start = i
+            while i < n and expr[i] not in (" ", "\t", "(", ")"):
+                if expr[i] == '"':
+                    raise DslSyntaxError(
+                        f"引数途中の引用符は先頭からクォートしてください: '{expr}'"
+                    )
+                i += 1
+            tokens.append(_Token("ATOM", f"{prefix}:{expr[arg_start:i]}"))
+            continue
+
+        word = expr[start:i]
+        if word == "and":
+            tokens.append(_Token("AND", word))
+        elif word == "or":
+            tokens.append(_Token("OR", word))
+        elif word == "not":
+            tokens.append(_Token("NOT", word))
+        else:
+            tokens.append(_Token("ATOM", word))
+
+    return tokens
+
+
+class _ExprParser:
+    """括弧付き論理式の再帰下降パーサ（not > and > or、最大深さ 64）。"""
+
+    def __init__(self, tokens: list[_Token], config: FilterConfig) -> None:
+        self._tokens = tokens
+        self._pos = 0
+        self._config = config
+
+    def _peek(self) -> _Token | None:
+        if self._pos < len(self._tokens):
+            return self._tokens[self._pos]
+        return None
+
+    def _advance(self) -> _Token:
+        tok = self._tokens[self._pos]
+        self._pos += 1
+        return tok
+
+    def parse(self) -> LinePredicate:
+        if not self._tokens:
+            raise DslSyntaxError("論理式が空です。")
+        pred = self._parse_or(0)
+        if self._peek() is not None:
+            raise DslSyntaxError(
+                f"余分なトークンがあります: '{self._peek().value}'"  # type: ignore[union-attr]
+            )
+        return pred
+
+    def _parse_or(self, depth: int) -> LinePredicate:
+        preds = [self._parse_and(depth)]
+        while self._peek() is not None and self._peek().kind == "OR":  # type: ignore[union-attr]
+            self._advance()
+            preds.append(self._parse_and(depth))
+        if len(preds) == 1:
+            return preds[0]
+        frozen = tuple(preds)
+        return lambda doc, idx, ps=frozen: any(p(doc, idx) for p in ps)
+
+    def _parse_and(self, depth: int) -> LinePredicate:
+        preds = [self._parse_not(depth)]
+        while self._peek() is not None and self._peek().kind == "AND":  # type: ignore[union-attr]
+            self._advance()
+            preds.append(self._parse_not(depth))
+        if len(preds) == 1:
+            return preds[0]
+        frozen = tuple(preds)
+        return lambda doc, idx, ps=frozen: all(p(doc, idx) for p in ps)
+
+    def _parse_not(self, depth: int) -> LinePredicate:
+        tok = self._peek()
+        if tok is not None and tok.kind == "NOT":
+            next_depth = depth + 1
+            if next_depth > EXPR_MAX_DEPTH:
+                raise DslSyntaxError(
+                    f"論理演算の入れ子深さが上限 ({EXPR_MAX_DEPTH}) を超えています。"
+                )
+            self._advance()
+            inner = self._parse_not(next_depth)
+            return lambda doc, idx, p=inner: not p(doc, idx)
+        return self._parse_primary(depth)
+
+    def _parse_primary(self, depth: int) -> LinePredicate:
+        tok = self._peek()
+        if tok is None:
+            raise DslSyntaxError("式が途中で終了しています。")
+        if tok.kind == "LPAREN":
+            next_depth = depth + 1
+            if next_depth > EXPR_MAX_DEPTH:
+                raise DslSyntaxError(
+                    f"括弧の入れ子深さが上限 ({EXPR_MAX_DEPTH}) を超えています。"
+                )
+            self._advance()
+            inner = self._parse_or(next_depth)
+            closing = self._peek()
+            if closing is None or closing.kind != "RPAREN":
+                raise DslSyntaxError("閉じ括弧 ')' が不足しています。")
+            self._advance()
+            return inner
+        if tok.kind == "ATOM":
+            self._advance()
+            return _compile_atom(tok.value, self._config)
+        raise DslSyntaxError(f"予期しないトークンです: '{tok.value}'")
+
+
+def _compile_atom(atom: str, config: FilterConfig) -> LinePredicate:
+    """単一のアトム（単純パターンまたは 種類:引数）をコンパイルする。"""
+    if ":" not in atom:
+        if atom in SIMPLE_PATTERNS:
+            return _compile_simple_pattern(atom)
+        raise DslSyntaxError(f"未知のパターンです: '{atom}'")
+    kind, arg = atom.split(":", 1)
+    if kind in LEGACY_LOGIC_OPS:
+        raise DslSyntaxError(
+            f"論理式内にレガシー演算子 '{kind}:' は混在できません。"
+        )
+    return _compile_arg_pattern(kind, arg, config)
+
+
+def _compile_legacy(
+    pattern: str, config: FilterConfig, depth: int
+) -> LinePredicate:
+    """レガシー論理演算または単一パターンをコンパイルする。"""
+    op = _starts_with_legacy_logic(pattern)
+    if op is not None:
+        next_depth = depth + 1
+        if next_depth > EXPR_MAX_DEPTH:
+            raise DslSyntaxError(
+                f"論理演算の入れ子深さが上限 ({EXPR_MAX_DEPTH}) を超えています。"
+            )
+        args_str = pattern[len(op) + 1 :]
+        parts = split_legacy_logic_args(args_str)
+        if op == "not":
+            if len(parts) != 1:
+                raise DslSyntaxError(
+                    f"not: にはオペランドを 1 つだけ指定してください: '{pattern}'"
+                )
+            inner = _compile_legacy(parts[0], config, next_depth)
+            return lambda doc, idx, p=inner: not p(doc, idx)
+        compiled = tuple(
+            _compile_legacy(part, config, next_depth) for part in parts
+        )
+        if op == "and":
+            return lambda doc, idx, ps=compiled: all(p(doc, idx) for p in ps)
+        return lambda doc, idx, ps=compiled: any(p(doc, idx) for p in ps)
+
+    if ":" in pattern:
+        kind, arg = pattern.split(":", 1)
+        return _compile_arg_pattern(kind, arg, config)
+    if pattern in SIMPLE_PATTERNS:
+        return _compile_simple_pattern(pattern)
+    raise DslSyntaxError(f"未知のパターンです: '{pattern}'")
+
+
+def compile_single_pattern(
+    kind: str, arg: str, config: FilterConfig
+) -> LinePredicate:
+    """引数付き単一パターンを式判別を経由せず直接コンパイルする（CLI 簡易オプション用）。"""
+    return _compile_arg_pattern(kind, arg, config)
+
+
+def compile_dsl(pattern: str, config: FilterConfig) -> LinePredicate:
+    """DSL 文字列（レガシー記法および括弧付き論理式構文）を述語へコンパイルする。"""
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise DslSyntaxError("パターンが空です。")
+    trimmed = pattern.strip()
+    if is_expression_syntax(trimmed):
+        tokens = _tokenize_expression(trimmed)
+        return _ExprParser(tokens, config).parse()
+    return _compile_legacy(trimmed, config, 0)
+
+
+# ========================================
+# CLI 簡易オプション解析・条件合成
+# ========================================
+
+
+def parse_state_option(spec: str) -> frozenset[TaskState]:
+    """--state のカンマ区切り指定（状態名・[ ] 形式・1 文字形式）を状態集合へ変換する。"""
+    if not spec:
+        raise CliUsageError("--state の値が空です。")
+    parts = spec.split(",")
+    states: set[TaskState] = set()
+    for raw in parts:
+        # 1 文字半角スペース " " はオープン状態として許可する
+        if raw == " ":
+            states.add(TaskState.OPEN)
+            continue
+        stripped = raw.strip()
+        if stripped in STATE_NAME_TO_STATE:
+            states.add(STATE_NAME_TO_STATE[stripped])
+        elif stripped in STATE_BRACKET_TO_STATE:
+            states.add(STATE_BRACKET_TO_STATE[stripped])
+        elif stripped in STATE_CHAR_TO_STATE:
+            states.add(STATE_CHAR_TO_STATE[stripped])
+        else:
+            raise CliUsageError(
+                f"--state に無効な状態が指定されました: '{raw}'"
+            )
+    return frozenset(states)
+
+
+def combine_predicates(
+    predicates: list[LinePredicate],
+    *,
+    mode: CombineMode = CombineMode.AND,
+    invert: bool = False,
+) -> LinePredicate:
+    """複数の述語を AND / OR 結合し、必要に応じて反転する。"""
+    if not predicates:
+        raise CliUsageError(
+            "フィルタ条件が 1 つも指定されていません（全行出力は -p any-line を指定してください）。"
+        )
+    if len(predicates) == 1:
+        combined = predicates[0]
+    else:
+        frozen = tuple(predicates)
+        if mode == CombineMode.AND:
+            combined = lambda doc, idx, ps=frozen: all(p(doc, idx) for p in ps)
+        else:
+            combined = lambda doc, idx, ps=frozen: any(p(doc, idx) for p in ps)
+
+    if invert:
+        return lambda doc, idx, p=combined: not p(doc, idx)
+    return combined
+
+
+def parse_today_option(raw: str | None) -> date:
+    """--today YYYY-MM-DD を厳密に解析する（省略時はローカル現在日）。"""
+    if raw is None:
+        return date.today()
+    parsed = parse_date_with_format(raw, DEFAULT_DATE_FORMAT)
+    if parsed is None:
+        raise CliUsageError(
+            f"--today には実在する YYYY-MM-DD 形式の日付を指定してください: '{raw}'"
+        )
+    return parsed
+
+
+def validate_week_start(week_start: int) -> int:
+    """--week-start の 0..6 範囲および非 bool int を検証する。"""
+    if not is_strict_int(week_start) or not (0 <= week_start <= 6):
+        raise CliUsageError(
+            f"--week-start には 0〜6 の整数を指定してください: '{week_start}'"
+        )
+    return week_start
+
+
+# ========================================
+# マッチ実行・表示コンテキスト計算
+# ========================================
+
+
+def match_document_lines(
+    doc: ParsedDocument, predicate: LinePredicate
+) -> list[int]:
+    """文書内の全行へ述語を適用し、一致した 0 始まり行インデックスの昇順リストを返す。"""
+    return [i for i in range(len(doc.lines)) if predicate(doc, i)]
+
+
+def compute_display_lines(
+    doc: ParsedDocument,
+    matched_indices: list[int],
+    *,
+    context: DisplayContext = DisplayContext.HEADING_ONLY,
+    multiline_mode: MultilineMode = MultilineMode.AUTO,
+) -> list[int]:
+    """マッチ行集合から表示コンテキストを適用した出力行インデックス昇順リストを構築する。"""
+    if not matched_indices:
+        return []
+
+    show_multiline = (
+        multiline_mode == MultilineMode.SHOW
+        or (multiline_mode == MultilineMode.AUTO and context == DisplayContext.ALL)
+    )
+
+    display_set: set[int] = set(matched_indices)
+
+    # 複数行コメント行の追加
+    if show_multiline:
+        for idx in matched_indices:
+            rng = doc.lines[idx].multiline_comment_range
+            if rng is not None:
+                for k in range(rng[0], rng[1] + 1):
+                    display_set.add(k)
+
+    if context == DisplayContext.NONE:
+        return sorted(display_set)
+
+    # 親見出し行・Setext 下線行・見出し前後の区切り空行を追加
+    added_headings: set[int] = set()
+    for idx in matched_indices:
+        for h_idx in doc.lines[idx].enclosing_headings:
+            if h_idx in added_headings:
+                continue
+            added_headings.add(h_idx)
+            heading = doc.headings[h_idx]
+            display_set.add(heading.line_idx)
+            if heading.underline_idx is not None:
+                display_set.add(heading.underline_idx)
+            # 見出し直前の区切り空行（line_idx は非負整数のため != 0 で先頭行を除外）
+            if (
+                heading.line_idx != 0
+                and doc.lines[heading.line_idx - 1].kind == LineKind.EMPTY
+            ):
+                display_set.add(heading.line_idx - 1)
+            # 見出し直後の区切り空行（Setext は下線の直後。包含マッチ行があるため範囲内が保証される）
+            after_idx = (
+                heading.underline_idx + 1
+                if heading.underline_idx is not None
+                else heading.line_idx + 1
+            )
+            if doc.lines[after_idx].kind == LineKind.EMPTY:
+                display_set.add(after_idx)
+
+    sorted_indices = sorted(display_set)
+
+    # 先頭の非空出力行より前の余分な空行は付けない（マッチ行が必ず存在するため境界内で停止する）
+    matched_set = set(matched_indices)
+    start_pos = 0
+    while (
+        doc.lines[sorted_indices[start_pos]].kind == LineKind.EMPTY
+        and sorted_indices[start_pos] not in matched_set
+    ):
+        start_pos += 1
+    sorted_indices = sorted_indices[start_pos:]
+
+    # 連続する空行を 1 行に圧縮（ただし --context all の複数行コメント内は除外しないが
+    # 複数行コメント内の M スペース行やコードブロック内空行は LineKind.MULTILINE_COMMENT のため
+    # LineKind.EMPTY とは区別され自動的に保持される）
+    if context == DisplayContext.HEADING_ONLY:
+        collapsed: list[int] = []
+        prev_empty = False
+        for idx in sorted_indices:
+            is_empty = doc.lines[idx].kind == LineKind.EMPTY
+            if is_empty and prev_empty:
+                continue
+            collapsed.append(idx)
+            prev_empty = is_empty
+        return collapsed
+
+    return sorted_indices
+
+
+def count_matches(
+    doc: ParsedDocument,
+    matched_indices: list[int],
+    *,
+    include_others: bool = False,
+) -> int:
+    """--count 用のマッチ件数を返す（既定ではタスク行のみ計上）。"""
+    if include_others:
+        return len(matched_indices)
+    return sum(
+        1 for idx in matched_indices if doc.lines[idx].kind == LineKind.TASK
+    )
+
+
+def format_output_lines(
+    doc: ParsedDocument,
+    display_indices: list[int],
+    *,
+    line_numbers: bool = False,
+) -> str:
+    """出力行インデックス列を LF 区切り文字列へ整形する。"""
+    if not display_indices:
+        return ""
+    out_lines: list[str] = []
+    for idx in display_indices:
+        raw = doc.lines[idx].raw
+        if line_numbers:
+            out_lines.append(f"{idx + 1}:{raw}")
+        else:
+            out_lines.append(raw)
+    return "\n".join(out_lines) + "\n"
+
+
+# ============================================================================
+# Section 5: Mover & Atomic File I/O
+# 終了タスク抽出、O(N+E) 階層見出し挿入、原子的ファイル更新。
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class MovableEntry:
+    """移動対象となる 1 エントリ（サブツリーまたは単一タスク行＋複数行コメント）。"""
+
+    start_idx: int
+    end_idx: int
+    heading_path: tuple[tuple[int, str], ...]
+    lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MovePlan:
+    """メモリ上で構築された移動計画。"""
+
+    source_path: str
+    done_path: str
+    real_source_path: str
+    real_done_path: str
+    done_exists: bool
+    entries: tuple[MovableEntry, ...]
+    new_source_lines: tuple[str, ...]
+    new_done_lines: tuple[str, ...]
+    source_newline: str
+    done_newline: str
+
+
+def validate_done_suffix(suffix: str) -> str:
+    """--done-suffix の妥当性（空・パス区切り・..・NUL 禁止）を検証する。"""
+    if not isinstance(suffix, str) or not suffix:
+        raise CliUsageError("--done-suffix に空文字列は指定できません。")
+    if "\x00" in suffix:
+        raise CliUsageError("--done-suffix に NUL 文字は含められません。")
+    if "/" in suffix or "\\" in suffix or ".." in suffix:
+        raise CliUsageError(
+            f"--done-suffix にパス区切り文字や '..' は含められません: '{suffix}'"
+        )
+    return suffix
+
+
+def validate_after_days(after_days: int | None) -> int | None:
+    """--after-days の妥当性（None または 0 以上の非 bool 整数）を検証する。"""
+    if after_days is None:
+        return None
+    if not is_strict_int(after_days) or after_days < 0:
+        raise CliUsageError(
+            f"--after-days には 0 以上の整数を指定してください: '{after_days}'"
+        )
+    return after_days
+
+
+def resolve_default_done_path(
+    source_path: str, suffix: str = DEFAULT_DONE_SUFFIX
+) -> str:
+    """入力ファイルパスから既定の done ファイルパス (<stem><suffix><ext>) を生成する。"""
+    validate_done_suffix(suffix)
+    dir_name, base_name = os.path.split(source_path)
+    stem, ext = os.path.splitext(base_name)
+    done_name = f"{stem}{suffix}{ext}"
+    return os.path.join(dir_name, done_name) if dir_name else done_name
+
+
+def _is_writable_file(path: str) -> bool:
+    """ファイルが書き込み可能か（モードビットと os.access の双方）を判定する。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if (st.st_mode & 0o222) == 0:
+        return False
+    return os.access(path, os.W_OK)
+
+
+def _is_readable_file(path: str) -> bool:
+    """ファイルが読み込み可能か（モードビットと os.access の双方）を判定する。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if (st.st_mode & 0o444) == 0:
+        return False
+    return os.access(path, os.R_OK)
+
+
+def _is_writable_dir(path: str) -> bool:
+    """ディレクトリが書き込み可能か（モードビットと os.access の双方）を判定する。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if (st.st_mode & 0o222) == 0:
+        return False
+    return os.access(path, os.W_OK | os.X_OK)
+
+
+def validate_move_preconditions(
+    source_path: str,
+    done_path: str,
+    *,
+    done_suffix: str = DEFAULT_DONE_SUFFIX,
+    allow_done_file: bool = False,
+) -> tuple[str, str, bool]:
+    """move-done の事前検証を行い、(real_source, real_done, done_exists) を返す。"""
+    validate_done_suffix(done_suffix)
+    if source_path == "-":
+        raise CliUsageError("move-done では標準入力 '-' を指定できません。")
+    if "\x00" in source_path or "\x00" in done_path:
+        raise CliUsageError("ファイルパスに NUL 文字は含められません。")
+
+    # 元ファイル検証
+    if os.path.lexists(source_path) and not os.path.exists(source_path):
+        raise MovePreconditionError(
+            f"{source_path}: シンボリックリンクの参照先が存在しません。"
+        )
+    if not os.path.exists(source_path):
+        raise MovePreconditionError(f"{source_path}: ファイルが存在しません。")
+
+    real_source = os.path.realpath(source_path)
+    if not os.path.isfile(real_source):
+        raise MovePreconditionError(
+            f"{source_path}: 通常ファイルではありません。"
+        )
+    if not _is_readable_file(real_source):
+        raise MovePreconditionError(
+            f"{source_path}: 読み込み権限がありません。"
+        )
+    if not _is_writable_file(real_source):
+        raise MovePreconditionError(
+            f"{source_path}: 書き込み権限がありません。"
+        )
+
+    # done ファイル名ガード
+    if not allow_done_file:
+        stem, _ = os.path.splitext(os.path.basename(source_path))
+        if stem.endswith(done_suffix):
+            raise MovePreconditionError(
+                f"{source_path}: 既に done ファイル名（接尾辞 '{done_suffix}'）です。",
+                hint="実行する場合は --allow-done-file を指定してください。",
+            )
+
+    # done ファイル検証
+    done_exists = False
+    if os.path.lexists(done_path):
+        if not os.path.exists(done_path):
+            raise MovePreconditionError(
+                f"{done_path}: シンボリックリンクの参照先が存在しません。"
+            )
+        real_done = os.path.realpath(done_path)
+        if not os.path.isfile(real_done):
+            raise MovePreconditionError(
+                f"{done_path}: 通常ファイルではありません。"
+            )
+        if real_source == real_done or os.path.samefile(real_source, real_done):
+            raise MovePreconditionError(
+                f"{done_path}: 移動元と移動先が同一ファイルです。"
+            )
+        if not _is_readable_file(real_done) or not _is_writable_file(real_done):
+            raise MovePreconditionError(
+                f"{done_path}: 読み書き権限がありません。"
+            )
+        done_exists = True
+    else:
+        abs_done = os.path.abspath(done_path)
+        parent_dir = os.path.dirname(abs_done)
+        if not os.path.exists(parent_dir):
+            raise MovePreconditionError(
+                f"{done_path}: 親ディレクトリが存在しません。"
+            )
+        real_parent = os.path.realpath(parent_dir)
+        if not os.path.isdir(real_parent):
+            raise MovePreconditionError(
+                f"{done_path}: 親パスがディレクトリではありません。"
+            )
+        if not _is_writable_dir(real_parent):
+            raise MovePreconditionError(
+                f"{done_path}: 親ディレクトリへの書き込み権限がありません。"
+            )
+        real_done = os.path.join(real_parent, os.path.basename(abs_done))
+        if real_source == real_done:
+            raise MovePreconditionError(
+                f"{done_path}: 移動元と移動先が同一ファイルです。"
+            )
+
+    return real_source, real_done, done_exists
+
+
+def _find_subtree_end(doc: ParsedDocument, root_idx: int) -> int:
+    """タスク行 root_idx のサブツリー末尾行インデックス（包括）を返す。"""
+    root_indent = doc.lines[root_idx].indent
+    end_idx = root_idx
+    seen_blank = False
+    n = len(doc.lines)
+    j = root_idx + 1
+    while j < n:
+        info = doc.lines[j]
+        # 複数行コメント内コードブロックは 0 文字空行や深いインデントも含め継続する
+        if info.in_comment_fence:
+            end_idx = j
+            seen_blank = False
+            j += 1
+            continue
+        if info.kind == LineKind.EMPTY:
+            seen_blank = True
+            j += 1
+            continue
+        if info.kind in (
+            LineKind.CODE_BLOCK,
+            LineKind.HEADING,
+            LineKind.SETEXT_UNDERLINE,
+        ):
+            break
+        if info.indent > root_indent:
+            if seen_blank:
+                # 仕様 3.4.2: 空行はその後にインデントが深いタスク行または /// 行が続く場合のみ含む
+                if info.kind in (LineKind.TASK, LineKind.COMMENT):
+                    end_idx = j
+                    seen_blank = False
+                    j += 1
+                    continue
+                break
+            end_idx = j
+            j += 1
+            continue
+        break
+    return end_idx
+
+
+def _find_line_unit_end(doc: ParsedDocument, task_idx: int) -> int:
+    """単一タスク行とその直後の複数行コメント末尾インデックス（包括）を返す。"""
+    rng = doc.lines[task_idx].multiline_comment_range
+    if rng is not None:
+        return rng[1]
+    return task_idx
+
+
+def _dedent_lines(raw_lines: list[str], strip_spaces: int) -> tuple[str, ...]:
+    """先頭から最大 strip_spaces 個の半角スペースを除去して相対インデントを保持する。"""
+    if not strip_spaces:
+        return tuple(raw_lines)
+    result: list[str] = []
+    for line in raw_lines:
+        removable = 0
+        limit = min(strip_spaces, len(line))
+        while removable < limit and line[removable] == " ":
+            removable += 1
+        result.append(line[removable:])
+    return tuple(result)
+
+
+def _range_satisfies_after_days(
+    doc: ParsedDocument,
+    start_idx: int,
+    end_idx: int,
+    after_days: int,
+    today: date,
+) -> bool:
+    """範囲内の全タスク行が #done を持ち、基準日から after_days 日以上前か判定する。"""
+    for idx in range(start_idx, end_idx + 1):
+        if doc.lines[idx].kind != LineKind.TASK:
+            continue
+        done_date = doc.line_done_date(idx)
+        if done_date is None:
+            return False
+        if (today - done_date).days < after_days:
+            return False
+    return True
+
+
+def extract_movable_entries(
+    doc: ParsedDocument,
+    *,
+    unit: MoveUnit = MoveUnit.SUBTREE,
+    after_days: int | None = None,
+    today: date | None = None,
+) -> list[MovableEntry]:
+    """文書から移動条件を満たすエントリ一覧を抽出する（純粋ロジック）。"""
+    validate_after_days(after_days)
+    ref_today = today if today is not None else date.today()
+    entries: list[MovableEntry] = []
+    n = len(doc.lines)
+    i = 0
+
+    while i < n:
+        info = doc.lines[i]
+        if info.kind != LineKind.TASK or info.state not in FINISHED_STATES:
+            i += 1
+            continue
+
+        if unit == MoveUnit.SUBTREE:
+            if info.parent_task_idx is not None:
+                i += 1
+                continue
+            end_idx = _find_subtree_end(doc, i)
+            # サブツリー内の全タスクが完了または廃止であること
+            all_finished = all(
+                doc.lines[k].state in FINISHED_STATES
+                for k in range(i, end_idx + 1)
+                if doc.lines[k].kind == LineKind.TASK
+            )
+            if not all_finished:
+                i = end_idx + 1
+                continue
+            if after_days is not None and not _range_satisfies_after_days(
+                doc, i, end_idx, after_days, ref_today
+            ):
+                i = end_idx + 1
+                continue
+            raw_slice = [doc.lines[k].raw for k in range(i, end_idx + 1)]
+            entries.append(
+                MovableEntry(
+                    start_idx=i,
+                    end_idx=end_idx,
+                    heading_path=doc.heading_path_for_line(i),
+                    lines=_dedent_lines(raw_slice, info.indent),
+                )
+            )
+            i = end_idx + 1
+        else:
+            end_idx = _find_line_unit_end(doc, i)
+            if after_days is not None and not _range_satisfies_after_days(
+                doc, i, i, after_days, ref_today
+            ):
+                i = end_idx + 1
+                continue
+            raw_slice = [doc.lines[k].raw for k in range(i, end_idx + 1)]
+            entries.append(
+                MovableEntry(
+                    start_idx=i,
+                    end_idx=end_idx,
+                    heading_path=doc.heading_path_for_line(i),
+                    lines=_dedent_lines(raw_slice, info.indent),
+                )
+            )
+            i = end_idx + 1
+
+    return entries
+
+
+def build_updated_source_lines(
+    source_lines: list[str], entries: list[MovableEntry]
+) -> list[str]:
+    """移動対象エントリの範囲を除いた元ファイルの新しい行リストを構築する。"""
+    if not entries:
+        return list(source_lines)
+    removed: set[int] = set()
+    for entry in entries:
+        for idx in range(entry.start_idx, entry.end_idx + 1):
+            removed.add(idx)
+    return [line for idx, line in enumerate(source_lines) if idx not in removed]
+
+
+class _NewHeadingNode:
+    """done ファイルへ新規追加する見出しサブツリーのノード（出現順保持）。"""
+
+    __slots__ = ("level", "text", "lines", "children")
+
+    def __init__(self, level: int, text: str) -> None:
+        self.level = level
+        self.text = text
+        self.lines: list[str] = []
+        self.children: dict[tuple[int, str], _NewHeadingNode] = {}
+
+
+def _add_to_new_tree(
+    roots: dict[tuple[int, str], _NewHeadingNode],
+    rel_path: tuple[tuple[int, str], ...],
+    entry_lines: list[str],
+) -> None:
+    """相対見出しパスを新規見出しツリーへ登録し、末端へエントリ行を追記する。"""
+    current_map = roots
+    node: _NewHeadingNode | None = None
+    for lv, txt in rel_path:
+        key = (lv, txt)
+        node = current_map.get(key)
+        if node is None:
+            node = _NewHeadingNode(lv, txt)
+            current_map[key] = node
+        current_map = node.children
+    assert node is not None
+    node.lines.extend(entry_lines)
+
+
+def _render_new_tree(
+    roots: dict[tuple[int, str], _NewHeadingNode],
+    *,
+    leading_blank: bool,
+) -> list[str]:
+    """新規見出しツリーを ATX 形式の行リストへ展開する。"""
+    out: list[str] = []
+
+    def _walk(node: _NewHeadingNode, is_first_top: bool) -> None:
+        if out:
+            if out[-1].strip() != "":
+                out.append("")
+        elif is_first_top and leading_blank:
+            out.append("")
+        out.append(f"{'#' * node.level} {node.text}")
+        out.extend(node.lines)
+        for child in node.children.values():
+            _walk(child, False)
+
+    for idx, root in enumerate(roots.values()):
+        _walk(root, idx == 0)
+    return out
+
+
+def _trim_trailing_blank_pos(lines: list[str], limit_idx: int, min_idx: int) -> int:
+    """挿入位置 limit_idx の直前にある空行をスキップした位置を返す（次の見出しとの空行を保持）。"""
+    pos = limit_idx
+    while pos > min_idx and lines[pos - 1].strip() == "":
+        pos -= 1
+    return pos
+
+
+def build_updated_done_lines(
+    done_lines: list[str],
+    entries: list[MovableEntry],
+    *,
+    date_format: str = DEFAULT_DATE_FORMAT,
+) -> list[str]:
+    """移動対象エントリをすべて反映した done ファイルの新しい行リストを O(N + E) で構築する。"""
+    if not entries:
+        return list(done_lines)
+
+    done_doc = parse_document(done_lines, date_format=date_format)
+    # 同一見出しパスが重複する場合は最初に出現した見出しを採用する
+    path_to_heading: dict[tuple[tuple[int, str], ...], HeadingInfo] = {}
+    for heading in done_doc.headings:
+        if heading.path not in path_to_heading:
+            path_to_heading[heading.path] = heading
+
+    direct_inserts: dict[int, list[str]] = {}
+    sub_trees: dict[int, dict[tuple[int, str], _NewHeadingNode]] = {}
+    new_root_tree: dict[tuple[int, str], _NewHeadingNode] = {}
+    tail_headless: list[str] = []
+
+    for entry in entries:
+        target_path = entry.heading_path
+        entry_lines = list(entry.lines)
+        if not target_path:
+            tail_headless.extend(entry_lines)
+            continue
+
+        matched_heading: HeadingInfo | None = None
+        matched_len = 0
+        for prefix_len in range(len(target_path), 0, -1):
+            candidate = path_to_heading.get(target_path[:prefix_len])
+            if candidate is not None:
+                matched_heading = candidate
+                matched_len = prefix_len
+                break
+
+        if matched_heading is not None and matched_len == len(target_path):
+            direct_inserts.setdefault(matched_heading.index, []).extend(
+                entry_lines
+            )
+        elif matched_heading is not None:
+            tree = sub_trees.setdefault(matched_heading.index, {})
+            _add_to_new_tree(tree, target_path[matched_len:], entry_lines)
+        else:
+            _add_to_new_tree(new_root_tree, target_path, entry_lines)
+
+    # 挿入位置ごとに挿入イベントを登録:
+    # 同一位置に複数見出しが重なる場合、内側（index 大）の direct_inserts を先に、
+    # 続いて内側から外側（index 大→小）の sub_trees を配置する
+    pos_events: dict[int, list[tuple[int, int, list[str] | dict[tuple[int, str], _NewHeadingNode]]]] = {}
+
+    for h_idx, lines_to_add in direct_inserts.items():
+        h = done_doc.headings[h_idx]
+        pos = _trim_trailing_blank_pos(
+            done_lines, h.direct_end + 1, h.content_start
+        )
+        pos_events.setdefault(pos, []).append((0, -h_idx, lines_to_add))
+
+    for h_idx, tree in sub_trees.items():
+        h = done_doc.headings[h_idx]
+        pos = _trim_trailing_blank_pos(
+            done_lines, h.section_end + 1, h.content_start
+        )
+        pos_events.setdefault(pos, []).append((1, -h_idx, tree))
+
+    result: list[str] = []
+    n = len(done_lines)
+
+    def _flush_pos(pos: int) -> None:
+        events = pos_events.get(pos)
+        if not events:
+            return
+        events.sort(key=lambda item: (item[0], item[1]))
+        for kind, _order, payload in events:
+            if kind == 0:
+                result.extend(payload)  # type: ignore[arg-type]
+            else:
+                # 親見出し行が必ず既に出力済みのため result は非空
+                need_blank = result[-1].strip() != ""
+                result.extend(
+                    _render_new_tree(
+                        payload,  # type: ignore[arg-type]
+                        leading_blank=need_blank,
+                    )
+                )
+
+    for idx in range(n):
+        _flush_pos(idx)
+        result.append(done_lines[idx])
+    _flush_pos(n)
+
+    if new_root_tree:
+        need_blank = bool(result) and result[-1].strip() != ""
+        result.extend(
+            _render_new_tree(new_root_tree, leading_blank=need_blank)
+        )
+
+    if tail_headless:
+        result.extend(tail_headless)
+
+    return result
+
+
+def serialize_lines(lines: tuple[str, ...] | list[str], newline: str) -> bytes:
+    """行リストを指定改行コードの UTF-8 バイト列へ変換する（非空時は末尾改行を保証）。"""
+    if not lines:
+        return b""
+    return (newline.join(lines) + newline).encode("utf-8")
+
+
+def atomic_write_bytes(real_path: str, data: bytes) -> None:
+    """実体ファイルと同一ディレクトリへ一時ファイルを作成し fsync + os.replace で原子的に置換する。"""
+    dir_path = os.path.dirname(real_path) or "."
+    existing_mode: int | None = None
+    if os.path.exists(real_path):
+        try:
+            existing_mode = stat.S_IMODE(os.stat(real_path).st_mode)
+        except OSError:
+            existing_mode = None
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dir_path,
+            prefix=".altodo_tmp_",
+            delete=False,
+        ) as fp:
+            tmp_path = fp.name
+            fp.write(data)
+            fp.flush()
+            os.fsync(fp.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, real_path)
+        tmp_path = None
+    except OSError as exc:
+        raise FileOperationError(
+            f"{real_path}: ファイルの書き込みに失敗しました ({exc.strerror or exc})。"
+        ) from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def plan_move_done(
+    source_path: str,
+    *,
+    done_file: str | None = None,
+    done_suffix: str = DEFAULT_DONE_SUFFIX,
+    unit: MoveUnit = MoveUnit.SUBTREE,
+    after_days: int | None = None,
+    date_format: str = DEFAULT_DATE_FORMAT,
+    today: date | None = None,
+    allow_done_file: bool = False,
+) -> MovePlan:
+    """事前検証とメモリ上の移動計画構築を実行する（ファイル書き込みは行わない）。"""
+    validate_date_format(date_format)
+    validate_done_suffix(done_suffix)
+    validate_after_days(after_days)
+
+    done_path = (
+        done_file
+        if done_file is not None
+        else resolve_default_done_path(source_path, done_suffix)
+    )
+    real_source, real_done, done_exists = validate_move_preconditions(
+        source_path,
+        done_path,
+        done_suffix=done_suffix,
+        allow_done_file=allow_done_file,
+    )
+
+    src_lines, src_nl, src_trailing = read_altodo_file(real_source)
+    src_doc = parse_document(
+        src_lines,
+        newline=src_nl,
+        has_trailing_newline=src_trailing,
+        date_format=date_format,
+    )
+    entries = extract_movable_entries(
+        src_doc,
+        unit=unit,
+        after_days=after_days,
+        today=today,
+    )
+
+    if not entries:
+        return MovePlan(
+            source_path=source_path,
+            done_path=done_path,
+            real_source_path=real_source,
+            real_done_path=real_done,
+            done_exists=done_exists,
+            entries=(),
+            new_source_lines=tuple(src_lines),
+            new_done_lines=(),
+            source_newline=src_nl,
+            done_newline="\n",
+        )
+
+    if done_exists:
+        done_lines, done_nl, _ = read_altodo_file(real_done)
+    else:
+        done_lines, done_nl = [], "\n"
+
+    new_done_lines = build_updated_done_lines(
+        done_lines, entries, date_format=date_format
+    )
+    new_source_lines = build_updated_source_lines(src_lines, entries)
+
+    return MovePlan(
+        source_path=source_path,
+        done_path=done_path,
+        real_source_path=real_source,
+        real_done_path=real_done,
+        done_exists=done_exists,
+        entries=tuple(entries),
+        new_source_lines=tuple(new_source_lines),
+        new_done_lines=tuple(new_done_lines),
+        source_newline=src_nl,
+        done_newline=done_nl,
+    )
+
+
+def execute_move_done(
+    plan: MovePlan, *, dry_run: bool = False
+) -> int:
+    """MovePlan に従って done ファイル → 元ファイルの順で原子的に更新し、移動件数を返す。"""
+    count = len(plan.entries)
+    if count == 0 or dry_run:
+        return count
+
+    done_bytes = serialize_lines(plan.new_done_lines, plan.done_newline)
+    source_bytes = serialize_lines(plan.new_source_lines, plan.source_newline)
+
+    # ステップ 3: done ファイル更新（失敗時は両ファイル無変更）
+    atomic_write_bytes(plan.real_done_path, done_bytes)
+
+    # ステップ 4: 元ファイル更新（失敗時は done 更新済み・元未更新を明示通知）
+    try:
+        atomic_write_bytes(plan.real_source_path, source_bytes)
+    except FileOperationError as exc:
+        raise FileOperationError(
+            f"{plan.source_path}: done ファイル ({plan.done_path}) は更新済みですが、"
+            f"元ファイルの更新に失敗しました ({exc.message})",
+            hint="タスク消失防止のため done ファイルは保持されています。"
+            "元ファイルと done ファイルの重複を確認してください。",
+        ) from exc
+
+    return count
+
+
+# ============================================================================
+# Section 6: CLI Entrypoint
+# argparse 引数解析、move-done / filter サブコマンド実行、main()。
+# ============================================================================
+
+
+class _StrictArgumentParser(argparse.ArgumentParser):
+    """引数エラー時に sys.exit ではなく CliUsageError を送出するパーサ。"""
+
+    def error(self, message: str) -> NoReturn:
+        raise CliUsageError(message)
+
+
+def _parse_non_neg_int_arg(raw: str) -> int:
+    """CLI オプションの 0 以上 ASCII 整数を厳密解析する。"""
+    if not raw.isascii() or not raw.isdigit():
+        raise CliUsageError(f"0 以上の整数を指定してください: '{raw}'")
+    return int(raw)
+
+
+def _parse_week_start_arg(raw: str) -> int:
+    """--week-start の 0〜6 整数を厳密解析する。"""
+    val = _parse_non_neg_int_arg(raw)
+    return validate_week_start(val)
+
+
+def _build_parser() -> _StrictArgumentParser:
+    """トップレベルおよび move-done / filter サブコマンドの引数パーサを構築する。"""
+    parser = _StrictArgumentParser(
+        prog="altodo.py",
+        description="altodo ファイルを操作する CLI ツール（move-done / filter）",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand")
+
+    # move-done サブコマンド
+    p_move = subparsers.add_parser(
+        "move-done",
+        help="完了 ([x])・廃止 ([~]) タスクを done ファイルへ移動する",
+    )
+    p_move.add_argument("file", metavar="FILE", help="移動元の .altodo ファイルパス")
+    p_move.add_argument(
+        "-o",
+        "--done-file",
+        dest="done_file",
+        default=None,
+        help="移動先 done ファイルパス（省略時: <stem><done-suffix><ext>）",
+    )
+    p_move.add_argument(
+        "--done-suffix",
+        dest="done_suffix",
+        default=DEFAULT_DONE_SUFFIX,
+        help=f"既定 done ファイル名へ付加する接尾辞（既定: {DEFAULT_DONE_SUFFIX}）",
+    )
+    p_move.add_argument(
+        "--unit",
+        choices=[u.value for u in MoveUnit],
+        default=MoveUnit.SUBTREE.value,
+        help="移動単位（既定: subtree）",
+    )
+    p_move.add_argument(
+        "--after-days",
+        dest="after_days",
+        default=None,
+        help="#done 日付が基準日から N 日以上前のタスクのみ移動する",
+    )
+    date_fmt_help = DEFAULT_DATE_FORMAT.replace("%", "%%")
+    p_move.add_argument(
+        "--date-format",
+        dest="date_format",
+        default=DEFAULT_DATE_FORMAT,
+        help=f"#done の日付フォールバック書式（既定: {date_fmt_help}）",
+    )
+    p_move.add_argument(
+        "--today",
+        dest="today",
+        default=None,
+        help="経過日数計算の基準日 (YYYY-MM-DD)",
+    )
+    p_move.add_argument(
+        "--allow-done-file",
+        dest="allow_done_file",
+        action="store_true",
+        help="入力ファイルが既に done 接尾辞で終わる場合も実行を許可する",
+    )
+    p_move.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="ファイルへ書き込まず移動対象のみ表示する",
+    )
+    p_move.add_argument(
+        "-v",
+        "--verbose",
+        dest="verbose",
+        action="store_true",
+        help="移動結果の要約（--dry-run 併用時は対象内容）を標準出力へ表示する",
+    )
+
+    # filter サブコマンド
+    p_filter = subparsers.add_parser(
+        "filter",
+        help="DSL または簡易オプションで絞り込んだ行を標準出力へ出力する",
+    )
+    p_filter.add_argument(
+        "file",
+        metavar="FILE",
+        nargs="?",
+        default="-",
+        help="入力 .altodo ファイルパス（省略時または '-' は標準入力）",
+    )
+    p_filter.add_argument(
+        "-p",
+        "--pattern",
+        dest="patterns",
+        action="append",
+        default=[],
+        help="DSL パターン文字列（複数回指定可）",
+    )
+    p_filter.add_argument(
+        "-s",
+        "--state",
+        dest="states",
+        action="append",
+        default=[],
+        help="タスク状態（open/progress/waiting/done/cancelled、[ ]/[@] 等。カンマ区切り可）",
+    )
+    p_filter.add_argument(
+        "--due",
+        dest="dues",
+        action="append",
+        default=[],
+        help="期日条件（due-date:CONDITION と同値）",
+    )
+    p_filter.add_argument(
+        "--start",
+        dest="starts",
+        action="append",
+        default=[],
+        help="開始日条件（start-date:CONDITION と同値）",
+    )
+    p_filter.add_argument(
+        "--done-date",
+        dest="done_dates",
+        action="append",
+        default=[],
+        help="完了日条件（done-date:CONDITION と同値）",
+    )
+    p_filter.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        default=[],
+        help="タグ条件（tag:TAG と同値）",
+    )
+    p_filter.add_argument(
+        "--person",
+        dest="persons",
+        action="append",
+        default=[],
+        help="担当者条件（person:NAME と同値）",
+    )
+    p_filter.add_argument(
+        "--priority",
+        dest="priority",
+        action="store_true",
+        help="優先度フラグ付き行（priority と同値）",
+    )
+    p_filter.add_argument(
+        "--priority-level",
+        dest="priority_levels",
+        action="append",
+        default=[],
+        help="優先度段階条件（priority:SPEC と同値）",
+    )
+    p_filter.add_argument(
+        "--star",
+        dest="star",
+        action="store_true",
+        help="スターフラグ付き行（star と同値）",
+    )
+    p_filter.add_argument(
+        "--heading",
+        dest="headings",
+        action="append",
+        default=[],
+        help="見出し配下の絞り込み（heading:REGEXP と同値）",
+    )
+    p_filter.add_argument(
+        "--text",
+        dest="texts",
+        action="append",
+        default=[],
+        help="部分文字列一致（text:STRING と同値）",
+    )
+    p_filter.add_argument(
+        "--regexp",
+        dest="regexps",
+        action="append",
+        default=[],
+        help="正規表現一致（regexp:REGEXP と同値）",
+    )
+    p_filter.add_argument(
+        "--level",
+        dest="levels",
+        action="append",
+        default=[],
+        help="ネストレベル一致（level:N と同値）",
+    )
+    p_filter.add_argument(
+        "--combine",
+        choices=[m.value for m in CombineMode],
+        default=CombineMode.AND.value,
+        help="複数条件の結合方法（既定: and）",
+    )
+    p_filter.add_argument(
+        "--invert",
+        action="store_true",
+        help="結合後の述語結果を反転する",
+    )
+    p_filter.add_argument(
+        "-c",
+        "--context",
+        choices=[c.value for c in DisplayContext],
+        default=DisplayContext.HEADING_ONLY.value,
+        help="表示コンテキスト（既定: heading-only）",
+    )
+    p_filter.add_argument(
+        "--multiline-comment",
+        dest="multiline_comment",
+        choices=[m.value for m in MultilineMode],
+        default=MultilineMode.AUTO.value,
+        help="複数行コメントの出力制御（既定: auto）",
+    )
+    p_filter.add_argument(
+        "-n",
+        "--line-number",
+        dest="line_number",
+        action="store_true",
+        help="各出力行の先頭に 1 始まりの行番号を N: 形式で付与する",
+    )
+    p_filter.add_argument(
+        "--count",
+        action="store_true",
+        help="マッチ件数のみを標準出力へ 1 行で出力する",
+    )
+    p_filter.add_argument(
+        "--count-include-others",
+        dest="count_include_others",
+        action="store_true",
+        help="--count 時にタスク行以外のマッチ行も計上する",
+    )
+    p_filter.add_argument(
+        "--case-sensitive",
+        dest="case_sensitive",
+        action="store_true",
+        help="テキスト・正規表現・見出し照合で大文字小文字を区別する",
+    )
+    p_filter.add_argument(
+        "--date-format",
+        dest="date_format",
+        default=DEFAULT_DATE_FORMAT,
+        help=f"入力および条件内の日付書式（既定: {date_fmt_help}）",
+    )
+    p_filter.add_argument(
+        "--week-start",
+        dest="week_start",
+        default=str(DEFAULT_WEEK_START),
+        help=f"this-week 判定の週開始曜日 0〜6（既定: {DEFAULT_WEEK_START}）",
+    )
+    p_filter.add_argument(
+        "--today",
+        dest="today",
+        default=None,
+        help="相対日付条件の基準日 (YYYY-MM-DD)",
+    )
+
+    return parser
+
+
+def _run_move_done(args: argparse.Namespace) -> int:
+    """move-done サブコマンドを実行する。"""
+    after_days = (
+        _parse_non_neg_int_arg(args.after_days)
+        if args.after_days is not None
+        else None
+    )
+    today = parse_today_option(args.today)
+    plan = plan_move_done(
+        args.file,
+        done_file=args.done_file,
+        done_suffix=args.done_suffix,
+        unit=MoveUnit(args.unit),
+        after_days=after_days,
+        date_format=args.date_format,
+        today=today,
+        allow_done_file=args.allow_done_file,
+    )
+    moved_count = execute_move_done(plan, dry_run=args.dry_run)
+
+    if args.dry_run:
+        sys.stdout.write(
+            f"[dry-run] Would move {moved_count} task(s) to {plan.done_path}\n"
+        )
+        if args.verbose and plan.entries:
+            for entry in plan.entries:
+                if entry.heading_path:
+                    path_str = " > ".join(
+                        f"{'#' * lv} {txt}" for lv, txt in entry.heading_path
+                    )
+                    sys.stdout.write(f"--- {path_str} ---\n")
+                for line in entry.lines:
+                    sys.stdout.write(f"{line}\n")
+    elif args.verbose:
+        sys.stdout.write(f"Moved {moved_count} task(s) to {plan.done_path}\n")
+
+    return int(ExitCode.OK)
+
+
+def _build_filter_predicates(
+    args: argparse.Namespace, config: FilterConfig
+) -> list[LinePredicate]:
+    """filter の CLI 引数から述語リストを構築する。"""
+    predicates: list[LinePredicate] = []
+
+    for pat in args.patterns:
+        predicates.append(compile_dsl(pat, config))
+
+    for state_spec in args.states:
+        state_set = parse_state_option(state_spec)
+        predicates.append(
+            lambda doc, idx, sts=state_set: doc.lines[idx].kind == LineKind.TASK
+            and doc.lines[idx].state in sts
+        )
+
+    for cond in args.dues:
+        predicates.append(compile_single_pattern("due-date", cond, config))
+    for cond in args.starts:
+        predicates.append(compile_single_pattern("start-date", cond, config))
+    for cond in args.done_dates:
+        predicates.append(compile_single_pattern("done-date", cond, config))
+    for tag in args.tags:
+        predicates.append(compile_single_pattern("tag", tag, config))
+    for person in args.persons:
+        predicates.append(compile_single_pattern("person", person, config))
+    if args.priority:
+        predicates.append(compile_dsl("priority", config))
+    for spec in args.priority_levels:
+        predicates.append(compile_single_pattern("priority", spec, config))
+    if args.star:
+        predicates.append(compile_dsl("star", config))
+    for h_pat in args.headings:
+        predicates.append(compile_single_pattern("heading", h_pat, config))
+    for text in args.texts:
+        predicates.append(compile_single_pattern("text", text, config))
+    for rx in args.regexps:
+        predicates.append(compile_single_pattern("regexp", rx, config))
+    for level in args.levels:
+        predicates.append(compile_single_pattern("level", level, config))
+
+    return predicates
+
+
+def _run_filter(args: argparse.Namespace) -> int:
+    """filter サブコマンドを実行する。"""
+    validate_date_format(args.date_format)
+    week_start = _parse_week_start_arg(args.week_start)
+    today = parse_today_option(args.today)
+    config = FilterConfig(
+        today=today,
+        date_format=args.date_format,
+        week_start=week_start,
+        case_sensitive=args.case_sensitive,
+    )
+
+    predicates = _build_filter_predicates(args, config)
+    combined = combine_predicates(
+        predicates,
+        mode=CombineMode(args.combine),
+        invert=args.invert,
+    )
+
+    if args.file == "-":
+        raw_bytes = sys.stdin.buffer.read()
+        lines, newline, has_trailing = decode_altodo_bytes(raw_bytes, "<stdin>")
+    else:
+        lines, newline, has_trailing = read_altodo_file(args.file)
+
+    doc = parse_document(
+        lines,
+        newline=newline,
+        has_trailing_newline=has_trailing,
+        date_format=args.date_format,
+    )
+    matched = match_document_lines(doc, combined)
+
+    if args.count:
+        total = count_matches(
+            doc, matched, include_others=args.count_include_others
+        )
+        sys.stdout.write(f"{total}\n")
+        return int(ExitCode.OK)
+
+    display_indices = compute_display_lines(
+        doc,
+        matched,
+        context=DisplayContext(args.context),
+        multiline_mode=MultilineMode(args.multiline_comment),
+    )
+    output = format_output_lines(
+        doc, display_indices, line_numbers=args.line_number
+    )
+    if output:
+        sys.stdout.write(output)
+    return int(ExitCode.OK)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI メインエントリポイント。終了コードを返す。"""
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+        if args.subcommand is None:
+            raise CliUsageError(
+                "サブコマンドを指定してください（move-done または filter）。"
+            )
+        if args.subcommand == "move-done":
+            return _run_move_done(args)
+        if args.subcommand == "filter":
+            return _run_filter(args)
+        raise CliUsageError(f"未知のサブコマンドです: '{args.subcommand}'")
+    except AltodoError as exc:
+        sys.stderr.write(f"error: {exc.message}\n")
+        if exc.hint:
+            sys.stderr.write(f"hint: {exc.hint}\n")
+        return int(exc.exit_code)
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        return int(ExitCode.OK)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -74,7 +74,7 @@
                       "[ ] 5 x#java\n[ ] 6 #JAVA\n[ ] 7 #java,\n[ ] 8 (#java)\n"
                       "[ ] 9 https://x/#java\n[ ] 10 #java:v\n[ ] 11 `#java`\n"
                       "/// 12 #java\n# H #java\n")))
-    (should (equal (dsl-review-matches text "tag:java") '(1 6 7 10 12)))
+    (should (equal (dsl-review-matches text "tag:java") '(1 6 10 12)))
     (should (equal (dsl-review-matches text "tag:java-x") '(3)))
     (should (equal (dsl-review-matches text "has-any-tag:java2|java_x") '(2 4)))
     (should (equal (dsl-review-matches text "tag:java:v") '(10)))))

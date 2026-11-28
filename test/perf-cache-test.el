@@ -310,6 +310,13 @@ The matchers gave up after 1000 candidates in one call."
         (insert "```\n[ ] in\n```\n")
         (forward-line -2)
         (font-lock-ensure)
+        (should (altodo--in-fenced-code-block-p))
+        ;; YAML front matter still delegates to markdown-mode.
+        (erase-buffer)
+        (insert "---\ntitle: x\n---\n[ ] a\n")
+        (goto-char (point-min))
+        (forward-line 1)
+        (font-lock-ensure)
         (setq calls 0)
         (should (altodo--in-fenced-code-block-p))
         (should (> calls 0))))))

@@ -463,19 +463,19 @@
     (insert "[ ] Project Y\n")
     (insert "    [x] Done task\n")
     (goto-char (point-min))
-    (let ((pred (altodo--compile-simple-pattern "and:not:parent-task-regexp:Project X,done")))
+    (let ((pred (altodo--compile-simple-pattern "and:done,not:parent-task-regexp:Project X")))
       (altodo--filter-lines pred)
-      ;; Only done tasks NOT under Project X (Project Y visible because matches NOT condition)
+      ;; Only done tasks NOT under Project X
       (goto-char (point-min))
       (should (invisible-p (point)))  ; Project X hidden
       (forward-line 1)
-      (should (invisible-p (point)))  ; Done task hidden
+      (should (invisible-p (point)))  ; Done task under X hidden
       (forward-line 1)
-      (should (invisible-p (point)))  ; Open task hidden
+      (should (invisible-p (point)))  ; Open task under X hidden
       (forward-line 1)
-      (should-not (invisible-p (point)))  ; Project Y visible (matches NOT condition)
+      (should (invisible-p (point)))  ; Project Y hidden (not done)
       (forward-line 1)
-      (should-not (invisible-p (point))))))  ; Done task visible
+      (should-not (invisible-p (point))))))  ; Done task under Y visible
 
 (ert-deftest test-advanced-multiple-parent-regexp ()
   "Test multiple parent-task-regexp in OR condition."

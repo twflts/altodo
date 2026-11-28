@@ -187,7 +187,7 @@ Return the name of the buffer shown in the selected window afterward."
   (should (equal (review-decisions--dates "[ ] a -> 2026-01-02x") '(nil))))
 
 (ert-deftest review-decisions-dates-are-recognized-in-three-kinds-of-lines ()
-  "Task lines, comment lines and headings have dates; other lines do not."
+  "Filter date extraction targets task and `///' lines; highlighting also covers headings."
   (let ((text (concat "# Milestone -> 2026-05-01\n"
                       "[ ] task -> 2026-05-02\n"
                       "/// note -> 2026-05-03\n"
@@ -195,12 +195,13 @@ Return the name of the buffer shown in the selected window afterward."
                       "plain text -> 2026-05-05\n"
                       "```\n[ ] in code -> 2026-05-06\n```\n")))
     (altodo-test-with-buffer text
+      (should (altodo--date-line-p))
       (let (dates)
         (while (not (eobp))
           (push (altodo--line-due-date-value) dates)
           (forward-line 1))
         (should (equal (nreverse dates)
-                       '("2026-05-01" "2026-05-02" "2026-05-03"
+                       '(nil "2026-05-02" "2026-05-03"
                          nil nil nil nil nil)))))))
 
 (ert-deftest review-decisions-due-date-filter-ignores-multi-line-comments ()

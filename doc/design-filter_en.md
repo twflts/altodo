@@ -21,7 +21,7 @@ Implement filtering functionality in altodo-mode to filter tasks and comments ba
 ### Filter Types
 
 | Filter             | Description                                |
-| ------------------ | ------------------------------------------ |
+|--------------------|--------------------------------------------|
 | State Filter       | done, progress, waiting, open, cancelled   |
 | Tag Filter         | Filter by `#tag`                           |
 | @person Filter     | Filter by `@person`                        |
@@ -54,7 +54,7 @@ Reasons:
 ### Alternative Options and Rejection Reasons
 
 | Method                       | Rejection Reason                                      |
-| ---------------------------- | ----------------------------------------------------- |
+|------------------------------|-------------------------------------------------------|
 | `keep-lines` / `flush-lines` | Destructive (deletes buffer contents)                 |
 | `occur-mode`                 | Displays in separate buffer (doesn't change original) |
 | text property                | Subject to undo/redo                                  |
@@ -425,7 +425,7 @@ This is the only path that applies the face of the row.
 ### 6.6 User Commands
 
 | Command                              | Description                            |
-| ------------------------------------ | -------------------------------------- |
+|--------------------------------------|----------------------------------------|
 | `altodo-filter-clear`                | Clear all filters                      |
 | `altodo-filter-by-pattern`           | Show only lines matching a DSL pattern |
 | `altodo-filter-show-done-only`       | Show only done tasks                   |
@@ -494,7 +494,7 @@ When the value of an entry is invalid and the entry cannot be drawn (a lambda th
 ### Filter Operations
 
 | Key           | Function        |
-| ------------- | --------------- |
+|---------------|-----------------|
 | `C-c C-v f c` | Clear filter    |
 | `C-c C-v s t` | Toggle sidebar  |
 | `C-c C-v s r` | Refresh sidebar |
@@ -503,7 +503,7 @@ When the value of an entry is invalid and the entry cannot be drawn (a lambda th
 ### Sidebar Operations
 
 | Key           | Function                                         |
-| ------------- | ------------------------------------------------ |
+|---------------|--------------------------------------------------|
 | `RET`, `SPC`  | Apply filter                                     |
 | `s`           | Select/deselect filter                           |
 | `C-<mouse-1>` | Select/deselect filter                           |
@@ -626,7 +626,7 @@ Each filter entry is defined as plist (property list):
 ### 13.3 Common Properties
 
 | Property                | Required | Description                                             |
-| ----------------------- | -------- | ------------------------------------------------------- |
+|-------------------------|----------|---------------------------------------------------------|
 | `:title`                | Required | Title to display in sidebar. `%n` displays match count  |
 | `:type`                 | Required | Entry type (described later)                            |
 | `:nest`                 | Optional | Indent level (default: 0)                               |
@@ -645,7 +645,7 @@ Each filter entry is defined as plist (property list):
 Controls which lines are displayed in addition to the matched lines when a filter is applied. The default is `heading-only`.
 
 | Value          | Description                                                                 |
-| -------------- | --------------------------------------------------------------------------- |
+|----------------|-----------------------------------------------------------------------------|
 | `heading-only` | Matched lines and their headings (default)                                  |
 | `all`          | Matched lines, their headings, and the multi-line comments of matched lines |
 | `none`         | Matched lines only                                                          |
@@ -673,7 +673,7 @@ Controls which lines are displayed in addition to the matched lines when a filte
 Controls which types of lines to include when counting. When both task lines and comment lines exist, specify which should be counted.
 
 | Value | Description                                             | Use Case                                                |
-| ----- | ------------------------------------------------------- | ------------------------------------------------------- |
+|-------|---------------------------------------------------------|---------------------------------------------------------|
 | `t`   | Count only task lines (exclude comment lines) (default) | Normal filtering. Multi-line comment lines are excluded |
 | `nil` | Count all lines (both task lines and comment lines)     | When you want to include comment lines in the count     |
 
@@ -713,7 +713,7 @@ With a pattern that does not match comment lines, such as `open`, both are **2**
 Not clickable, no filter applied. Used for visual separators or explanatory text.
 
 | Property | Required/Optional | Description   |
-| -------- | ----------------- | ------------- |
+|----------|-------------------|---------------|
 | `:face`  | Optional          | Face to apply |
 
 
@@ -722,7 +722,7 @@ Not clickable, no filter applied. Used for visual separators or explanatory text
 Not clickable, visual separator. It doesn't function as filter.
 
 | Property | Required/Optional | Description   |
-| -------- | ----------------- | ------------- |
+|----------|-------------------|---------------|
 | `:face`  | Optional          | Face to apply |
 
 
@@ -731,7 +731,7 @@ Not clickable, visual separator. It doesn't function as filter.
 Auto-collect values on display
 
 | Property             | Required/Optional | Description                                                                |
-| -------------------- | ----------------- | -------------------------------------------------------------------------- |
+|----------------------|-------------------|----------------------------------------------------------------------------|
 | `:dynamic-type`      | Required          | Target (`"person"`, `"tag"`, `"due"`, `"start"`, `"heading"`; symbols too) |
 | `:tag-mode`          | Optional          | Tag extraction mode (`"all"`, `"name-only"`, `"with-value"`)               |
 | `:exclude-person`    | Optional          | List of persons to exclude                                                 |
@@ -748,11 +748,9 @@ Persons and tags are merged ignoring the case, in the spelling of the first use 
 
 **`:tag-mode` Description**:
 
-| Mode           | Description                                           | Example                                                  |
-| -------------- | ----------------------------------------------------- | -------------------------------------------------------- |
-| `"all"`        | Extract both tags without values and tags with values | `#java`, `#priority:high` → `["java", "priority:high"]` |
-| `"name-only"`  | Extract tag names only (default)                      | `#java`, `#priority:high` → `["java", "priority"]`      |
-| `"with-value"` | Extract only tags with values                         | `#priority:high` → `["priority:high"]`                  |
+- `"all"`: Extract both tags without values and tags with values (e.g. `#java`, `#priority:high` → `["java", "priority:high"]`)
+- `"name-only"`: Extract tag names only (default; e.g. `#java`, `#priority:high` → `["java", "priority"]`)
+- `"with-value"`: Extract only tags with values (e.g. `#priority:high` → `["priority:high"]`)
 
 **Note**: `:tag-ignore-value` is deprecated. Use `:tag-mode` instead.
 
@@ -772,7 +770,7 @@ In `:title`, `%s` is the heading text, `%l` the level, and `%n` the number of un
 DSL pattern match. Describe filter condition with DSL pattern string. See "13.5 DSL Syntax" for details
 
 | Property                | Required/Optional | Description                         |
-| ----------------------- | ----------------- | ----------------------------------- |
+|-------------------------|-------------------|-------------------------------------|
 | `:pattern`              | Required          | DSL pattern string                  |
 | `:count-pattern-simple` | Optional          | DSL pattern used only to count `%n` |
 
@@ -799,7 +797,7 @@ DSL pattern match. Describe filter condition with DSL pattern string. See "13.5 
 Directly specify predicate function. Lambda function is evaluated on current line with no arguments, returns t to show, nil to hide.
 
 | Property                | Required/Optional | Description                             |
-| ----------------------- | ----------------- | --------------------------------------- |
+|-------------------------|-------------------|-----------------------------------------|
 | `:pattern`              | Required          | Lambda function                         |
 | `:count-pattern-lambda` | Optional          | Lambda function used only to count `%n` |
 
@@ -829,7 +827,7 @@ A lambda written in `.altodo-locals.el` does not run by default (`altodo-locals-
 Shows a month calendar in the sidebar. A separate library file, `altodo-calendar.el`, draws it with `altodo-calendar-insert`; altodo passes the faces and buttons of the days (`:day-function`). The face of a day cell changes with the number of tasks with due and start dates, and a day with tasks is a button that applies the filter of that day.
 
 | Property           | Required/Optional | Description                                                                |
-| ------------------ | ----------------- | -------------------------------------------------------------------------- |
+|--------------------|-------------------|----------------------------------------------------------------------------|
 | `:title`           | Optional          | Heading above the calendar. Not shown if empty                             |
 | `:nest`            | Optional          | Indent level                                                               |
 | `:calendar-target` | Optional          | Target: `due`, `start`, or `both` (default)                                |
@@ -861,20 +859,18 @@ The holiday function `altodo-calendar-japanese-holiday` follows the law on natio
 
 Shows the next days from today, one line per day, with the number of tasks with due (D) and start (S) dates. A line with tasks is a button that applies the filter of that day (only the kind of `altodo-calendar-priority` if the day has both).
 
-| Property           | Required/Optional | Description                                                                                      |
-| ------------------ | ----------------- | ------------------------------------------------------------------------------------------------ |
-| `:title`           | Optional          | Heading above the list                                                                           |
-| `:nest`            | Optional          | Indent level                                                                                     |
-| `:days`            | Optional          | Number of days shown (default 7)                                                                 |
-| `:calendar-target` | Optional          | `due`, `start`, or `both` (default)                                                              |
-| `:count-done`      | Optional          | `t` also counts done and cancelled tasks                                                         |
-| `:agenda-overdue`  | Optional          | `nil` hides the overdue line (by default it is shown if there are overdue tasks)                 |
-| `:date-format`     | Optional          | Format of the date: `altodo` (default), `done-tag`, or a format string                           |
-| `:show-weekday`    | Optional          | `nil` hides the weekday after the date (default `t`; see below for the names)                    |
-| `:today-label`     | Optional          | Label of the line of today (default `"Today"`)                                                   |
-| `:tomorrow-label`  | Optional          | Label of the line of tomorrow (default `"Tomorrow"`)                                             |
-| `:overdue-label`   | Optional          | Label of the overdue line (default `"Overdue"`)                                                  |
-| `:label-newline`   | Optional          | `t` puts a label on a line of its own, with the date and counts on the next line (default `nil`) |
+- `:title` (optional): Heading above the list
+- `:nest` (optional): Indent level
+- `:days` (optional): Number of days shown (default 7)
+- `:calendar-target` (optional): `due`, `start`, or `both` (default)
+- `:count-done` (optional): `t` also counts done and cancelled tasks
+- `:agenda-overdue` (optional): `nil` hides the overdue line (shown by default if there are overdue tasks)
+- `:date-format` (optional): Date format (`altodo` default, `done-tag`, or a format string)
+- `:show-weekday` (optional): `nil` hides the weekday after the date (default `t`; see below)
+- `:today-label` (optional): Label of today's row (default `"Today"`)
+- `:tomorrow-label` (optional): Label of tomorrow's row (default `"Tomorrow"`)
+- `:overdue-label` (optional): Label of the overdue row (default `"Overdue"`)
+- `:label-newline` (optional): `t` puts the label on its own line with date and counts on the next line (default `nil`)
 
 ```
 Overdue  1
@@ -915,7 +911,7 @@ Tomorrow
 Visual separator
 
 | Property   | Required/Optional | Description                                       |
-| ---------- | ----------------- | ------------------------------------------------- |
+|------------|-------------------|---------------------------------------------------|
 | `:pattern` | Optional          | Character to display in separator (default: `─`) |
 | `:title`   | Optional          | Text shown in the center of the separator         |
 
@@ -925,7 +921,7 @@ Visual separator
 Execute specified command on click
 
 | Property   | Required/Optional | Description         |
-| ---------- | ----------------- | ------------------- |
+|------------|-------------------|---------------------|
 | `:command` | Required          | Function to execute |
 
 
@@ -948,24 +944,25 @@ Execute specified command on click
 
 #### 13.5.1 Pattern Syntax
 
-A pattern is a string. There are three kinds.
+A pattern is a string supporting both the legacy DSL forms (three kinds) and parenthesized logical expressions.
 
 - Simple pattern: a name only. Example: `"done"`
-- Pattern with an argument: `type:argument`. Example: `"tag:java"`
-- Logical operation pattern: `operation:pattern,pattern,...`. Example: `"and:open,priority"`
+- Pattern with an argument: `type:argument`. Example: `"tag:java"`, `"priority:>=2"`
+- Legacy logical operation pattern: `operation:pattern,pattern,...`. Example: `"and:open,priority"`
+- Parenthesized logical expression: `(` `)` with `and` / `or` / `not`. Example: `"(open or progress) and due-date:today"`
 
 A pattern with a syntax error or an unknown type matches no line. The sidebar shows a message and treats the pattern as one that matches no line. `altodo-filter-by-pattern` signals a `user-error` and changes nothing.
 
 - Names of operations and patterns are lowercase only (`AND:open` and `Open` are errors)
 - Spaces around an argument are removed for the arguments of a logical operation and for the patterns that take several values. For the arguments of the other patterns (`text:`, the value of `tag-value:` and so on), spaces are part of the content
 - The patterns that take a regular expression (`regexp`, `heading`, `parent-task-regexp`, `root-task-regexp`, `multiline-comment-contains`) report an invalid regular expression as an error when the pattern is compiled
-- Lines in a fenced code block (`` ``` `` and `~~~`) are not tasks, comments or headings. This is common to the state and flag patterns (`done`, `open`, `priority`, `star` and so on), `task`, `comment`, `heading` and the date conditions. Indented code blocks are not handled (indentation means nesting)
+- Lines in a fenced code block (`` ``` `` and `~~~`, including those started inside a multi-line comment) are not tasks, comments or headings. Tags, person tags, and dates inside inline code spans (backticks) are also excluded from filtering. Indented code blocks are not handled (indentation means nesting)
 
 
 #### 13.5.2 Simple Patterns
 
 | Pattern                   | Description                                                                     |
-| ------------------------- | ------------------------------------------------------------------------------- |
+|---------------------------|---------------------------------------------------------------------------------|
 | `"done"`                  | Completed tasks                                                                 |
 | `"progress"`              | In-progress tasks                                                               |
 | `"waiting"`               | Waiting tasks                                                                   |
@@ -985,15 +982,17 @@ A pattern with a syntax error or an unknown type matches no line. The sidebar sh
 #### 13.5.3 Patterns with Arguments
 
 | Type                         | Syntax                              | Description                                          |
-| ---------------------------- | ----------------------------------- | ---------------------------------------------------- |
+|------------------------------|-------------------------------------|------------------------------------------------------|
 | `tag`                        | `tag:NAME`                          | Lines with the specified tag (see below)             |
 | `person`                     | `person:NAME`                       | Lines with the specified person (see below)          |
+| `priority`                   | `priority:SPEC`                     | Filter by priority level (`1`-`3`, `>=2`)            |
 | `text`                       | `text:STRING`                       | Lines containing the string                          |
 | `regexp`                     | `regexp:REGEXP`                     | Lines matching the regular expression                |
 | `level`                      | `level:N`                           | Lines at nest level N                                |
 | `heading`                    | `heading:REGEXP`                    | Task lines within the range of a heading (see below) |
 | `due-date`                   | `due-date:CONDITION`                | Filter by due date                                   |
 | `start-date`                 | `start-date:CONDITION`              | Filter by start date                                 |
+| `done-date`                  | `done-date:CONDITION`               | Filter by `#done` completion date                    |
 | `tag-value`                  | `tag-value:KEY VALUE`               | Filter by tag value                                  |
 | `state-any`                  | `state-any:S1,S2,...`               | Line with any of the states                          |
 | `has-any-flag`               | `has-any-flag:F1,F2,...`            | Line with any of the flags                           |
@@ -1004,16 +1003,16 @@ A pattern with a syntax error or an unknown type matches no line. The sidebar sh
 | `root-task-regexp`           | `root-task-regexp:REGEXP`           | Root parent task matches REGEXP (see below)          |
 | `multiline-comment-contains` | `multiline-comment-contains:REGEXP` | Multi-line comment matches the regular expression    |
 
-The arguments of a logical operation are split at commas. Therefore, an argument that contains a comma cannot be written inside a logical operation.
+The arguments of a legacy logical operation (`and:` / `or:`) are split at commas. To combine an argument containing commas with logical operators, use parenthesized logical expressions with double-quoted arguments (e.g. `text:"a, b" and open`).
 
-`tag`, `person`, `text`, `regexp`, `has-any-tag`, `has-all-tags` and `has-any-person` match only task lines and `///` lines. They do not match headings or normal text. They are not case-sensitive.
+`tag`, `person`, `text`, `regexp`, `tag-value`, `has-any-tag`, `has-all-tags`, `has-any-person`, `due-date`, `start-date` and `done-date` match only task lines and `///` lines. They do not match headings or normal text. Text, tag names and person names are not case-sensitive.
 
-- Tag: the same definition as the highlighting and the lists of dynamic filters. `#` comes at the beginning of the line or after a space, and the name is letters, digits, `_` and `-`. `tag:java` matches `#java` and `#java:value`, and does not match `#java-x`, `x#java` or `(#java)`. `tag:priority:high` matches the tag with a value `#priority:high`
-- Person: `@` comes at the beginning of the line or after a space, and the name goes up to the next space. `person:bob` matches `@bob` and `@Bob`, and does not match `@bob,` or `@bob.smith` (their names are `bob,` and `bob.smith`)
+- Tag: `#` comes at the beginning of the line or after whitespace, the name consists of letters, digits, `_` and `-`, and the end of the tag (or value) must be followed by whitespace or end of line (inline code spans excluded). `tag:java` matches `#java` and `#java:value`, and does not match `#java-x`, `x#java`, `(#java)` or `#java,`. `tag:priority:high` matches `#priority:high`
+- Person: `@` comes at the beginning of the line or after whitespace, and the name goes up to the next whitespace or end of line (inline code spans excluded). `person:bob` matches `@bob` and `@Bob`, and does not match `@bob,` or `@bob.smith`
 - Level: `N` of `level:N` is an integer of 0 or more. The level is the quotient of the number of indentation columns divided by 4 (rounded down). A value that is not an integer is an error
-- Priority: `priority` matches `!`, `!!` and `!!!`. To select one level, use `regexp:` (e.g. `regexp:^\[.\] !! `)
-- Comment: `comment` allows spaces and tabs as indentation. A line of `///` alone and `///x` are not comments
-- State mark: the judgment of a task line also accepts `[]` (no mark) and `[ ]foo` (no space after `]`), and the state patterns such as `done` treat `[X]` like `[x]`. Write the marks as the specification defines them
+- Priority: the simple pattern `priority` matches `!`, `!!` and `!!!`. To filter by level, use `priority:SPEC` where `SPEC` is `1`-`3` or `OP N` (`OP` in `>`, `<`, `=`, `>=`, `<=`; `N` in `1`-`3`, e.g. `priority:2`, `priority:>=2`)
+- Comment: `comment` requires space indentation and `/// `. A line of `///` alone, `///x`, or tab indentation is not a comment
+- State mark: a task line requires space indentation, a lowercase state mark (`[ ]`, `[@]`, `[w]`, `[x]`, `[~]`), and a following space or end of line. `[]`, `[ ]foo`, `[X]` and tab indentation are not task lines
 - Parent task: the parent of `parent-task-regexp` is the direct task above with less indentation. The pattern matches the parent task and its children (including `///` lines and multi-line comments). The text matched is the whole line of the parent (state mark, flags and tags included). `root-task-regexp` matches the nearest task above without indentation in the same way. A heading cuts the relation to the tasks above it: an indented task under a heading has neither a parent nor a root
 
 
@@ -1023,17 +1022,17 @@ The multi-value patterns `state-any`, `has-any-flag`, `has-any-tag`, `has-all-ta
 `REGEXP` of `heading:REGEXP` is a regular expression searched in the text of each heading (it is not anchored). Anchor it with `^` and `$` (`^Work$`) to leave out `Workshop`. Write `C\+\+` for a heading with a special character such as `C++`. Every heading with a match counts, and the range of a heading includes the lines under its child headings. Headings are ATX and Setext headings. The matching lines are the task lines, `///` lines and multi-line comment lines in the range. An invalid regular expression is an error when the pattern is compiled.
 
 
-#### 13.5.4 Date Conditions (due-date / start-date)
+#### 13.5.4 Date Conditions (due-date / start-date / done-date)
 
-The due date (`-> DATE`) and the start date (`DATE ->`) are recognized by the same rule in the coloring, the filters, the sidebar calendar and agenda, and the date input.
+Due dates (`-> DATE`), start dates (`DATE ->`), and completion dates (`#done:TIMESTAMP`) are matched with the following rules.
 
-- Lines: task lines, `///` comment lines and headings. A date is not recognized in a multi-line comment, in plain text or in a fenced code block
+- Lines: task lines and `///` comment lines only (headings, multi-line comments, plain text, fenced code blocks and inline code spans are excluded from filtering; dates in headings are for highlighting only)
 - Spaces: a space is needed around the date and around the arrow (the beginning and the end of the line count as spaces). `a->2026-01-01` and `2026-01-01x ->` are not dates
 
 `CONDITION` of `due-date:CONDITION` is as follows. The format of `DATE` follows `altodo-date-format`.
 
 | Condition           | Description                        | Example                                  |
-| ------------------- | ---------------------------------- | ---------------------------------------- |
+|---------------------|------------------------------------|------------------------------------------|
 | `overdue`           | Past the due date                  | `due-date:overdue`                       |
 | `today`             | Due today                          | `due-date:today`                         |
 | `tomorrow`          | Due tomorrow                       | `due-date:tomorrow`                      |
@@ -1046,29 +1045,32 @@ The due date (`-> DATE`) and the start date (`DATE ->`) are recognized by the sa
 | `past:N`            | N or more days ago                 | `due-date:past:3`                        |
 | `DATE`              | Matches the specified date         | `due-date:2024-06-30`                    |
 
-For `start-date:CONDITION`, use `passed` (the start date is in the past) and `not-yet` (the start date is in the future) instead of `overdue`. The other conditions are the same.
+For `start-date:CONDITION`, use `passed` (in the past) and `not-yet` (in the future) instead of `overdue`. For `done-date:CONDITION`, the resolved local calendar date of `#done` (offset ISO 8601 and Unix times converted to local time zone) is evaluated using `passed` instead of `overdue`. The other conditions are common.
 
-A line with a date that does not exist (such as `2026-02-30`) matches no date condition. Writing a date that does not exist in a condition is an error. Relative conditions (`today`, `overdue`, etc.) use the real date whatever `altodo-date-format` is.
+A line with a date that does not exist (such as `2026-02-30`) matches no date condition. Writing a date that does not exist in a condition, or writing `between:START:END` with `START > END`, is a compile-time error. Relative conditions (`today`, `overdue`, etc.) use the real date whatever `altodo-date-format` is.
 
 
 #### 13.5.5 Logical Operations
 
-| Operation | Syntax          | Description                                     |
-| --------- | --------------- | ----------------------------------------------- |
-| `and`     | `and:P1,P2,...` | Matches all                                     |
-| `or`      | `or:P1,P2,...`  | Matches any                                     |
-| `not`     | `not:P`         | Does not match (only the first pattern is used) |
+Both legacy logical syntax (`op:P1,P2,...`) and parenthesized logical expressions are supported.
+
+| Operation | Legacy syntax   | Expression syntax | Description    |
+|-----------|-----------------|-------------------|----------------|
+| `and`     | `and:P1,P2,...` | `P1 and P2`       | Matches all    |
+| `or`      | `or:P1,P2,...`  | `P1 or P2`        | Matches any    |
+| `not`     | `not:P`         | `not P`           | Does not match |
 
 - `not` also applies to lines other than task lines (headings and normal text)
-- Operators can be nested to any depth when there is one operator at each level. Example: `and:and:open,priority,star`
-- When several operators are placed side by side, only the first level is split. Example: `or:and:open,priority,and:progress,star` means "open and with priority" or "in progress and with star". Placing operators side by side at the second level or deeper is not supported
-- A pattern with no operands after the operator (`and:`) and a pattern with an empty operand (`and:open,,priority`, `and:open,priority,`) are errors. Spaces around an operand are removed
+- Passing multiple operands to legacy `not:` (e.g. `not:open,done`) is a compile-time error (use `not:state-any:open|done` or `not (open or done)`)
+- In legacy syntax, operators can be nested to any depth when there is one operator per level, and side-by-side operators are split at the first level. Missing operands (`and:`) and empty operands (`and:open,,priority`, `and:open,priority,`) are errors
+- Parenthesized logical expressions allow arbitrary nesting (up to depth 64) with precedence `not` > `and` > `or` (left-associative). Arguments containing spaces, parentheses, commas or quotes can be double-quoted (e.g. `(open or progress) and text:"a, b"`; escape `"` and `\` as `\"` and `\\`)
+- Auto-detection: patterns starting with `and:`, `or:` or `not:` use legacy syntax; patterns starting with `(` or `not ` use expression syntax; single patterns that take space-containing arguments (`text:`, `regexp:`, `heading:`, `tag-value:`, etc.) without a logical operator after a closing quote are treated as single patterns; otherwise patterns containing whitespace-delimited `and`/`or` or parentheses are parsed as expression syntax
 
 
 #### 13.5.6 Tag Value Conditions (tag-value)
 
 | Syntax                  | Description                                    |
-| ----------------------- | ---------------------------------------------- |
+|-------------------------|------------------------------------------------|
 | `tag-value:KEY VALUE`   | Exact match                                    |
 | `tag-value:KEY (V1 V2)` | Matches any of the values (OR)                 |
 | `tag-value:KEY (OP N)`  | Numeric comparison (`>`, `<`, `=`, `>=`, `<=`) |
