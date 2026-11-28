@@ -499,8 +499,14 @@ class TestMoverFileOperations(unittest.TestCase):
             self.assertEqual(done.read_text(encoding="utf-8"), "[x] a\n")
             self.assertEqual(src.read_text(encoding="utf-8"), "[x] a\n[ ] b\n")
 
-            # N2: 途中失敗後の再実行で done へ二重追記せず元ファイルのみ削除（冪等性）
-            retry_plan = plan_move_done(str(src))
+            # N3: 既定（dedup=False）では同文・同日の別タスクを捨てず追記する
+            same_day_plan = plan_move_done(str(src))
+            self.assertEqual(same_day_plan.deduplicated_count, 0)
+            self.assertEqual(same_day_plan.new_done_lines, ("[x] a", "[x] a"))
+
+            # N2: 途中失敗後の --dedup 再実行で done へ二重追記せず元ファイルのみ削除（冪等性）
+            self.assertIn("--dedup", cm.exception.hint)
+            retry_plan = plan_move_done(str(src), dedup=True)
             self.assertEqual(retry_plan.deduplicated_count, 1)
             self.assertEqual(retry_plan.new_done_lines, ("[x] a",))
             replace_calls: list[str] = []
@@ -519,7 +525,7 @@ class TestMoverFileOperations(unittest.TestCase):
 
             # 全件重複スキップ時に元ファイル書き込みのみ失敗した場合は done 更新済み文言を出さない
             src.write_text("[x] a\n[ ] b\n", encoding="utf-8")
-            retry_fail_plan = plan_move_done(str(src))
+            retry_fail_plan = plan_move_done(str(src), dedup=True)
             with mock.patch("os.replace", side_effect=OSError("src failed")):
                 with self.assertRaises(FileOperationError) as cm2:
                     execute_move_done(retry_fail_plan)
@@ -549,7 +555,7 @@ class TestMoverFileOperations(unittest.TestCase):
             (["[x] a"], 0),
         )
 
-        # 見出し付きセクション＋見出しあり done 先頭の見出しなし領域の重複スキップ
+        # 見出し付きセクション＋見出しあり done 先頭の見出しなし領域の dedup=False / dedup=True 比較
         src_doc = parse_document(
             [
                 "[x] h1",
@@ -569,7 +575,18 @@ class TestMoverFileOperations(unittest.TestCase):
             "[x] w1",
             "    detail",
         ]
-        updated, dedup = _build_updated_done_lines_with_dedup(done_existing, entries)
+        # dedup=False（既定）: 同文タスクも捨てずに全件追記
+        no_dedup_lines, no_dedup_cnt = _build_updated_done_lines_with_dedup(
+            done_existing, entries, dedup=False
+        )
+        self.assertEqual(no_dedup_cnt, 0)
+        self.assertEqual(no_dedup_lines.count("[x] h1"), 2)
+        self.assertEqual(no_dedup_lines.count("[x] w1"), 2)
+
+        # dedup=True: 末尾一致 2 件をスキップ
+        updated, dedup = _build_updated_done_lines_with_dedup(
+            done_existing, entries, dedup=True
+        )
         self.assertEqual(dedup, 2)
         self.assertEqual(
             updated,
@@ -585,7 +602,9 @@ class TestMoverFileOperations(unittest.TestCase):
             ],
         )
         # すでに全件が末尾に一致していれば done 行リスト無変更
-        updated2, dedup2 = _build_updated_done_lines_with_dedup(updated, entries)
+        updated2, dedup2 = _build_updated_done_lines_with_dedup(
+            updated, entries, dedup=True
+        )
         self.assertEqual(dedup2, 4)
         self.assertEqual(updated2, updated)
 

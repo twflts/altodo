@@ -106,6 +106,7 @@ python3 altodo.py move-done FILE [OPTIONS]
 - `--include-cancelled-without-done`: allow moving `[~]` without `#done` even when `--after-days` is set
 - `--date-format FMT` (default `%Y-%m-%d`) / `--today YYYY-MM-DD`: `#done` fallback format / reference date
 - `--allow-done-file`: allow running on a file whose stem already ends with `--done-suffix`
+- `--dedup`: skip appending entries that already match the target section tail of the done file (for recovery retries after a partial failure; off by default so identical-text same-day tasks are never dropped)
 - `--dry-run` / `-v, --verbose`: always prints preview (`[dry-run] Would move ...`) without writing / prints `Moved N task(s) to PATH` (`N` = root entries in `subtree` or lines in `line`; `Moved 0 task(s) (no files modified)` on 0) plus skip reasons if any
 
 
@@ -115,7 +116,7 @@ python3 altodo.py move-done FILE [OPTIONS]
 - Preserves full parent heading path (ATX & Setext normalized to ATX; `#` inside code fences and YAML front matter ignored; follows blank-line-after-heading style of existing done file). Headless tasks go to top (before first heading)
 - Unclosed comment code fences are treated as plain comment text (never swallow following headings or open tasks)
 - `#done` resolution: offset ISO 8601 (`Z`/`±HH:MM`/`±HHMM`/`±HH`, arbitrary fractional seconds) and 9+ digit Unix timestamps convert to local calendar date; naive ISO 8601 uses written date
-- Atomic write order: `done file -> source file` with pre-write concurrent-edit check (mtime/size/inode). Preserves symlink target (hard links are unlinked on `os.replace`), mode (new done uses `0o666 & ~umask`), LF/CRLF (new done inherits source), trailing newline, and UTF-8 BOM. If a retry occurs after a partial failure where entries already match the target section tail of the done file, duplicate append is skipped automatically
+- Atomic write order: `done file -> source file` with pre-write concurrent-edit check (mtime/size/inode). Preserves symlink target (hard links are unlinked on `os.replace`), mode (new done uses `0o666 & ~umask`), LF/CRLF (new done inherits source), trailing newline, and UTF-8 BOM. On a partial failure where the done file succeeded but the source write failed, rerun with `--dedup` to remove the already-appended entries from the source without duplicating them
 
 
 ## Exit Codes & Agent Pitfalls

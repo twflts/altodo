@@ -317,7 +317,7 @@ __Example__
 #### 3.6.2 Dependency #dep
 
 A tag indicating a dependency can be created. For tasks with dependencies, a dependent task cannot be executed unless the dependency is completed.
-Specify the value of the referenced ID with `#dep:[value]`.
+Specify the value of the referenced ID with `#dep:[value]`. To depend on multiple tasks, repeat the tag (`#dep:ID1 #dep:ID2`); comma-separated values (`#dep:ID1,ID2`) are treated as a single ID string rather than split.
 It is possible to specify a non-existent ID value, but no dependency is set and the task becomes a task without dependencies.
 
 ```

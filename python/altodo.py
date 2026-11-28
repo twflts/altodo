@@ -3107,13 +3107,22 @@ def _dedup_trailing_entries(
     return remaining, matched_k
 
 
+def _flatten_entry_groups(entry_groups: list[list[str]]) -> list[str]:
+    """エントリ行リスト群を単一の行リストへ平坦化する。"""
+    out: list[str] = []
+    for grp in entry_groups:
+        out.extend(grp)
+    return out
+
+
 def _build_updated_done_lines_with_dedup(
     done_lines: list[str],
     entries: list[MovableEntry],
     *,
     date_format: str = DEFAULT_DATE_FORMAT,
+    dedup: bool = False,
 ) -> tuple[list[str], int]:
-    """移動対象エントリを反映した done 行リストと、末尾一致で重複スキップしたエントリ件数を返す。"""
+    """移動対象エントリを反映した done 行リストと、dedup 有効時に重複スキップした件数を返す。"""
     if not entries:
         return list(done_lines), 0
 
@@ -3168,22 +3177,28 @@ def _build_updated_done_lines_with_dedup(
             h_pos = _trim_trailing_blank_pos(
                 done_lines, first_h_line, done_doc.front_matter_lines
             )
-            existing_headless = done_lines[done_doc.front_matter_lines : h_pos]
-            headless_lines, skipped = _dedup_trailing_entries(
-                existing_headless, headless_groups
-            )
-            dedup_count += skipped
+            if dedup:
+                existing_headless = done_lines[done_doc.front_matter_lines : h_pos]
+                headless_lines, skipped = _dedup_trailing_entries(
+                    existing_headless, headless_groups
+                )
+                dedup_count += skipped
+            else:
+                headless_lines = _flatten_entry_groups(headless_groups)
             if headless_lines:
                 pos_events.setdefault(h_pos, []).append((-1, 0, headless_lines))
         else:
-            h_end = _trim_trailing_blank_pos(
-                done_lines, len(done_lines), done_doc.front_matter_lines
-            )
-            existing_headless = done_lines[done_doc.front_matter_lines : h_end]
-            headless_lines, skipped = _dedup_trailing_entries(
-                existing_headless, headless_groups
-            )
-            dedup_count += skipped
+            if dedup:
+                h_end = _trim_trailing_blank_pos(
+                    done_lines, len(done_lines), done_doc.front_matter_lines
+                )
+                existing_headless = done_lines[done_doc.front_matter_lines : h_end]
+                headless_lines, skipped = _dedup_trailing_entries(
+                    existing_headless, headless_groups
+                )
+                dedup_count += skipped
+            else:
+                headless_lines = _flatten_entry_groups(headless_groups)
             trailing_headless = headless_lines
 
     for h_idx, groups in direct_groups.items():
@@ -3191,9 +3206,12 @@ def _build_updated_done_lines_with_dedup(
         pos = _trim_trailing_blank_pos(
             done_lines, h.direct_end + 1, h.content_start
         )
-        existing_section = done_lines[h.content_start : pos]
-        lines_to_add, skipped = _dedup_trailing_entries(existing_section, groups)
-        dedup_count += skipped
+        if dedup:
+            existing_section = done_lines[h.content_start : pos]
+            lines_to_add, skipped = _dedup_trailing_entries(existing_section, groups)
+            dedup_count += skipped
+        else:
+            lines_to_add = _flatten_entry_groups(groups)
         if lines_to_add:
             pos_events.setdefault(pos, []).append((0, -h_idx, lines_to_add))
 
@@ -3258,10 +3276,11 @@ def build_updated_done_lines(
     entries: list[MovableEntry],
     *,
     date_format: str = DEFAULT_DATE_FORMAT,
+    dedup: bool = False,
 ) -> list[str]:
     """移動対象エントリをすべて反映した done ファイルの新しい行リストを O(N + E) で構築する。"""
     updated, _ = _build_updated_done_lines_with_dedup(
-        done_lines, entries, date_format=date_format
+        done_lines, entries, date_format=date_format, dedup=dedup
     )
     return updated
 
@@ -3347,6 +3366,7 @@ def plan_move_done(
     today: date | None = None,
     allow_done_file: bool = False,
     include_cancelled_without_done: bool = False,
+    dedup: bool = False,
 ) -> MovePlan:
     """事前検証とメモリ上の移動計画構築を実行する（ファイル書き込みは行わない）。"""
     validate_date_format(date_format)
@@ -3413,7 +3433,7 @@ def plan_move_done(
         done_lines, done_nl, done_bom = [], src_nl, src_bom
 
     new_done_lines, dedup_count = _build_updated_done_lines_with_dedup(
-        done_lines, entries, date_format=date_format
+        done_lines, entries, date_format=date_format, dedup=dedup
     )
     new_source_lines = build_updated_source_lines(src_lines, entries)
 
@@ -3490,7 +3510,7 @@ def execute_move_done(
                 f"{plan.source_path}: done ファイル ({plan.done_path}) は更新済みですが、"
                 f"元ファイルの更新に失敗しました ({exc.message})",
                 hint="タスク消失防止のため done ファイルは保持されています。"
-                "再実行すると重複追記を回避して元ファイルから削除されます。",
+                "--dedup を付けて再実行すると重複追記を回避して元ファイルから削除できます。",
             ) from exc
         raise FileOperationError(
             f"{plan.source_path}: 元ファイルの更新に失敗しました ({exc.message})"
@@ -3944,6 +3964,12 @@ def _build_parser() -> _StrictArgumentParser:
         help="入力ファイルが既に done 接尾辞で終わる場合も実行を許可する",
     )
     p_move.add_argument(
+        "--dedup",
+        dest="dedup",
+        action="store_true",
+        help="done ファイルの該当セクション末尾に同一ブロックが既にある場合、重複追記をスキップする（途中失敗後の再実行用）",
+    )
+    p_move.add_argument(
         "--dry-run",
         dest="dry_run",
         action="store_true",
@@ -4215,6 +4241,7 @@ def _run_move_done(args: argparse.Namespace) -> int:
         today=today,
         allow_done_file=args.allow_done_file,
         include_cancelled_without_done=args.include_cancelled_without_done,
+        dedup=args.dedup,
     )
     moved_count = execute_move_done(plan, dry_run=args.dry_run)
 

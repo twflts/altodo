@@ -352,15 +352,27 @@ class TestCliEndToEnd(unittest.TestCase):
             r_bad_ign = run_cli(["lint", str(todo), "--ignore", "no-such-code"])
             self.assertEqual(r_bad_ign.returncode, 2)
 
-            # move-done の重複スキップ表示（--dry-run -v および -v）
+            # N3: 既定では同文・同日タスクを捨てずに追記する
+            src_same = Path(td) / "same.altodo"
+            done_same = Path(td) / "same_done.altodo"
+            src_same.write_text("# H\n[x] review #done:2026-01-01\n[ ] b\n", encoding="utf-8")
+            done_same.write_text("# H\n[x] review #done:2026-01-01\n", encoding="utf-8")
+            r_same = run_cli(["move-done", str(src_same)])
+            self.assertEqual(r_same.returncode, 0)
+            self.assertEqual(
+                done_same.read_text(encoding="utf-8"),
+                "# H\n[x] review #done:2026-01-01\n[x] review #done:2026-01-01\n",
+            )
+
+            # --dedup 指定時のみ重複スキップ表示（--dry-run -v および -v）
             src2 = Path(td) / "m.altodo"
             done2 = Path(td) / "m_done.altodo"
             src2.write_text("# H\n[x] a\n[ ] b\n", encoding="utf-8")
             done2.write_text("# H\n[x] a\n", encoding="utf-8")
-            r_dry = run_cli(["move-done", str(src2), "--dry-run", "-v"])
+            r_dry = run_cli(["move-done", str(src2), "--dedup", "--dry-run", "-v"])
             self.assertEqual(r_dry.returncode, 0)
             self.assertIn("would skip duplicate append", r_dry.stdout.decode("utf-8"))
-            r_run = run_cli(["move-done", str(src2), "-v"])
+            r_run = run_cli(["move-done", str(src2), "--dedup", "-v"])
             self.assertEqual(r_run.returncode, 0)
             self.assertIn("skipped duplicate append", r_run.stdout.decode("utf-8"))
             self.assertEqual(done2.read_text(encoding="utf-8"), "# H\n[x] a\n")

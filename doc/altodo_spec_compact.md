@@ -95,7 +95,7 @@ Writing `#`, `@`, or `->` literally is NOT supported yet (`\` escaping is planne
 ## Special Tags
 
 - `#id:VALUE` — unique task identifier
-- `#dep:VALUE` — dependency on `#id:VALUE` (blocked until target done; orphaned deps ignored)
+- `#dep:VALUE` — dependency on `#id:VALUE` (blocked until target done; orphaned deps ignored). For multiple dependencies, repeat the tag (`#dep:ID1 #dep:ID2`); comma-separated values are treated as a single ID, not split
 - `#done:TIMESTAMP` — completion time (ISO 8601 / unix time; removed on reopen)
 - `#group-start:DATE`, `#group-due:DATE` — put on a parent task: start/due date of the whole group (the task and its subtasks), specified once on the parent instead of on each subtask
 - `#seq-tasks` — children execute sequentially top-to-bottom (each child blocked by previous sibling)
