@@ -74,17 +74,17 @@ Inline elements inside inline code spans or fenced code blocks are disabled for 
 
 ### Tags
 
-`#name` or `#name:value` or `#name:"value with spaces"`. Name regex: `[a-zA-Z0-9_-]+`. Space required before `#` (or line start) and after the tag (not required at end of line). Multiple per line.
+`#name` or `#name:value` or `#name:"value with spaces"`. Name regex: `[a-zA-Z0-9_-]+`. Whitespace (space or tab) required before `#` (or line start) and after the tag (not required at end of line). Multiple per line.
 
 
 ### Dates
 
-`YYYY-MM-DD ->` (start), `-> YYYY-MM-DD` (due), `YYYY-MM-DD -> YYYY-MM-DD` (both). Space required around dates and `->`.
+`YYYY-MM-DD ->` (start), `-> YYYY-MM-DD` (due), `YYYY-MM-DD -> YYYY-MM-DD` (both). Whitespace (space or tab) required around dates and `->` (not required at line start/end).
 
 
 ### Person/Place
 
-`@name` where name is any non-space chars. Space required before `@` (or line start) and after the name (not required at end of line). Multiple per line.
+`@name` where name is any non-whitespace chars. Whitespace (space or tab) required before `@` (or line start) and after the name (not required at end of line). Multiple per line.
 
 
 ### Literal text / escaping

@@ -12,10 +12,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from altodo import (
+    LINT_CODES,
     CliUsageError,
     FileOperationError,
     LineKind,
     TaskState,
+    _has_path_in_graph,
     decode_altodo_bytes,
     extract_dates,
     extract_done_tag_value,
@@ -23,6 +25,7 @@ from altodo import (
     extract_tags,
     is_strict_int,
     lint_document,
+    lint_documents,
     mask_inline_code,
     parse_date_with_format,
     parse_document,
@@ -30,6 +33,7 @@ from altodo import (
     resolve_done_date,
     split_altodo_text,
     validate_date_format,
+    validate_lint_ignore_codes,
 )
 
 
@@ -521,36 +525,33 @@ class TestParseDocument(unittest.TestCase):
             "---",
             "[X] ignored in front matter",
             "---",
-            "[X] upper",  # front matter 直後（line_idx == front_matter_lines）境界検証
-            "[x] missing done #id:d1",
-            "[x] bad done #done:not-a-date",
-            "[ ] open with done #done:2026-01-01 #id:d1 #dep:missing",
-            "  [ ] bad indent",
-            "\t[ ] tab task",
-            "[ ]nospace",
-            "[x] with comment fence #done:2026-01-01",
-            "    ```",
-            "    unclosed comment fence",
-            "",
-            "```",
-            "unclosed top fence",
+            "[X] upper",  # 4: front matter 直後（line_idx == front_matter_lines）境界検証
+            "[x] missing done #id:d1",  # 5
+            "[x] bad done #done:not-a-date",  # 6
+            "[ ] open with done #done:2026-01-01 #id:d1 #dep:missing",  # 7
+            "  [ ] bad indent",  # 8
+            "\t[ ] tab task",  # 9
+            "[ ]nospace",  # 10
+            "[x] with comment fence #done:2026-01-01",  # 11
+            "    ```",  # 12
+            "    unclosed comment fence",  # 13
+            "",  # 14
+            "[ ] empty id #id: and empty quote #id:\"\" and `#id:`",  # 15
+            "[ ] empty seq #seq-tasks",  # 16
+            "    /// comment child does not satisfy seq-tasks",  # 17
+            "[ ] bad dates 2026-02-30 -> 2026-02-31 #group-due:2026-13-45 #group-start:2026-02-30",  # 18
+            "[x] dup done #done:2026-11-28T10:00:00+09:00 #done:2026-11-01",  # 19
+            "[ ] cyc1 #id:c1 #dep:c2",  # 20
+            "[ ] cyc2 #id:c2 #dep:c1",  # 21
+            "[ ] self cyc #id:s1 #dep:s1",  # 22
+            "[ ] branch to cyc #id:br1 #dep:c1",  # 23 (循環外の枝: circular-dep にしない)
+            "```",  # 24
+            "unclosed top fence",  # 25
         ]
         doc = parse_document(lines)
         issues = lint_document(doc)
         codes = {issue.code for issue in issues}
-        self.assertEqual(
-            codes,
-            {
-                "done-missing-timestamp",
-                "open-with-done-tag",
-                "duplicate-id",
-                "dangling-dep",
-                "invalid-indent",
-                "invalid-task-syntax",
-                "unclosed-comment-fence",
-                "unclosed-code-fence",
-            },
-        )
+        self.assertEqual(codes, LINT_CODES)
         # front matter 内の [X] は検出しない、直後行 (4 行目) の [X] および不正 #done 日付行 (6 行目) は検出する
         self.assertTrue(all(issue.line_no > 3 for issue in issues))
         done_missing_lines = {
@@ -565,14 +566,103 @@ class TestParseDocument(unittest.TestCase):
             if issue.code == "invalid-task-syntax"
         }
         self.assertEqual(invalid_syntax_lines, {4, 9, 10})
+        circular_lines = {
+            issue.line_no
+            for issue in issues
+            if issue.code == "circular-dep"
+        }
+        self.assertEqual(circular_lines, {20, 21, 22})
+        # 行 18 に 4 件（開始日・期日・#group-due・#group-start）の invalid-date
+        invalid_date_issues = [i for i in issues if i.code == "invalid-date"]
+        self.assertEqual(len(invalid_date_issues), 4)
+        self.assertTrue(all(i.line_no == 18 for i in invalid_date_issues))
 
         clean_doc = parse_document(
             [
-                "[ ] ok #id:t1",
+                "[ ] ok #id:t1 #seq-tasks #group-start:2026-01-01 #group-due:2026-01-31 2026-01-01 -> 2026-01-31",
                 "    [x] done child #done:2026-01-01 #dep:t1",
+                "[ ] plain tag #work and valued #seq-tasks:v1",
+                "/// comment with `#id:` in inline code and #dep:t1",
             ]
         )
         self.assertEqual(lint_document(clean_doc), [])
+
+    def test_lint_documents_cross_file_ref_ignore_and_graph(self) -> None:
+        # validate_lint_ignore_codes の正規化とエラー検証
+        self.assertEqual(
+            validate_lint_ignore_codes(["dangling-dep", " empty-seq-tasks , invalid-date "]),
+            frozenset({"dangling-dep", "empty-seq-tasks", "invalid-date"}),
+        )
+        with self.assertRaises(CliUsageError):
+            validate_lint_ignore_codes(["unknown-code"])
+        with self.assertRaises(CliUsageError):
+            validate_lint_ignore_codes(["dangling-dep,"])
+
+        # _has_path_in_graph の直接・間接・自己参照・非到達・循環非無限ループ
+        g = {"a": {"b"}, "b": {"c"}, "c": {"a"}, "x": {"a"}}
+        self.assertTrue(_has_path_in_graph(g, "a", "a"))
+        self.assertTrue(_has_path_in_graph(g, "a", "c"))
+        self.assertFalse(_has_path_in_graph(g, "a", "x"))
+
+        # N1: 複数ファイル共有 ID 名前空間（#dep 解決・ファイル間重複・ファイル間循環）
+        doc_todo = parse_document(
+            [
+                "[ ] task1 #id:T1 #dep:D1",
+                "[ ] task2 #id:DUP #dep:MISSING",
+                "[ ] cross cyc #id:X1 #dep:X2",
+            ]
+        )
+        doc_done = parse_document(
+            [
+                "[x] done1 #id:D1 #done:2026-01-01",
+                "[x] done2 #id:DUP #done:2026-01-01",
+                "[x] cross cyc2 #id:X2 #dep:X1 #done:2026-01-01",
+            ]
+        )
+        cross = lint_documents([("todo.altodo", doc_todo), ("done.altodo", doc_done)])
+        # D1 参照は解決され dangling-dep にならない。MISSING のみ dangling-dep
+        dangling = [(lbl, i.line_no) for lbl, i in cross if i.code == "dangling-dep"]
+        self.assertEqual(dangling, [("todo.altodo", 2)])
+        # ファイル間 duplicate-id は後出ファイル側で検出され先行ファイル名を含む
+        dups = [(lbl, i.line_no, i.message) for lbl, i in cross if i.code == "duplicate-id"]
+        self.assertEqual(len(dups), 1)
+        self.assertEqual((dups[0][0], dups[0][1]), ("done.altodo", 2))
+        self.assertIn("todo.altodo:2", dups[0][2])
+        # ファイル間 circular-dep
+        cycs = {(lbl, i.line_no) for lbl, i in cross if i.code == "circular-dep"}
+        self.assertEqual(cycs, {("todo.altodo", 3), ("done.altodo", 3)})
+
+        # --ref 相当: ref_docs 自身の警告（missing #done・内部重複等）は報告せず、参照解決と衝突検出のみ行う
+        doc_ref_noisy = parse_document(
+            [
+                "[x] ref ok #id:D1",  # done-missing-timestamp があるが ref なので報告されない
+                "[x] ref dup #id:D1",  # ref 内重複も報告されない
+                "[x] ref collide #id:DUP #done:2026-01-01",
+                "[x] ref cyc #id:X2 #dep:X1 #done:2026-01-01",
+            ]
+        )
+        with_ref = lint_documents(
+            [("todo.altodo", doc_todo)],
+            ref_docs=[("done.altodo", doc_ref_noisy)],
+        )
+        self.assertTrue(all(lbl == "todo.altodo" for lbl, _ in with_ref))
+        ref_codes = [(i.line_no, i.code) for _, i in with_ref]
+        self.assertEqual(
+            ref_codes,
+            [
+                (2, "dangling-dep"),
+                (2, "duplicate-id"),
+                (3, "circular-dep"),
+            ],
+        )
+
+        # ignore_codes 指定で該当コードを除外
+        filtered = lint_documents(
+            [("todo.altodo", doc_todo)],
+            ref_docs=[("done.altodo", doc_ref_noisy)],
+            ignore_codes={"dangling-dep", "duplicate-id"},
+        )
+        self.assertEqual([(i.line_no, i.code) for _, i in filtered], [(3, "circular-dep")])
 
 
 if __name__ == "__main__":

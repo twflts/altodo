@@ -314,6 +314,58 @@ class TestCliEndToEnd(unittest.TestCase):
                 "# Sec\n[x] done\n",
             )
 
+    def test_lint_cross_file_ref_ignore_and_dedup_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            todo = Path(td) / "project.altodo"
+            done = Path(td) / "project_done.altodo"
+            todo.write_text(
+                "[ ] open #id:T2 #dep:T1\n[ ] orphan #dep:NOPE\n",
+                encoding="utf-8",
+            )
+            # done 側には T1 と、done 側固有の lint 問題（#done 欠落）を含める
+            done.write_text(
+                "[x] finished #id:T1\n",
+                encoding="utf-8",
+            )
+
+            # 単体 lint: T1 と NOPE の 2 件が dangling-dep
+            r_single = run_cli(["lint", str(todo)])
+            self.assertEqual(r_single.returncode, 1)
+            self.assertEqual(len(r_single.stdout.decode("utf-8").splitlines()), 2)
+
+            # --ref で done を渡すと T1 は解決され、done 側の done-missing-timestamp は出ない
+            r_ref = run_cli(["lint", str(todo), "--ref", str(done)])
+            self.assertEqual(r_ref.returncode, 1)
+            out_ref = r_ref.stdout.decode("utf-8")
+            self.assertIn("NOPE", out_ref)
+            self.assertNotIn("T1", out_ref)
+            self.assertNotIn("done-missing-timestamp", out_ref)
+
+            # --ignore dangling-dep で終了コード 0 を維持
+            r_ign = run_cli(
+                ["lint", str(todo), "--ref", str(done), "--ignore", "dangling-dep"]
+            )
+            self.assertEqual(r_ign.returncode, 0)
+            self.assertEqual(r_ign.stdout, b"")
+
+            # 未知の --ignore コードは終了コード 2
+            r_bad_ign = run_cli(["lint", str(todo), "--ignore", "no-such-code"])
+            self.assertEqual(r_bad_ign.returncode, 2)
+
+            # move-done の重複スキップ表示（--dry-run -v および -v）
+            src2 = Path(td) / "m.altodo"
+            done2 = Path(td) / "m_done.altodo"
+            src2.write_text("# H\n[x] a\n[ ] b\n", encoding="utf-8")
+            done2.write_text("# H\n[x] a\n", encoding="utf-8")
+            r_dry = run_cli(["move-done", str(src2), "--dry-run", "-v"])
+            self.assertEqual(r_dry.returncode, 0)
+            self.assertIn("would skip duplicate append", r_dry.stdout.decode("utf-8"))
+            r_run = run_cli(["move-done", str(src2), "-v"])
+            self.assertEqual(r_run.returncode, 0)
+            self.assertIn("skipped duplicate append", r_run.stdout.decode("utf-8"))
+            self.assertEqual(done2.read_text(encoding="utf-8"), "# H\n[x] a\n")
+            self.assertEqual(src2.read_text(encoding="utf-8"), "# H\n[ ] b\n")
+
         # __all__ に列挙された全公開シンボルがモジュールに実在すること
         sys.path.insert(0, str(CLI_PATH.parent))
         import altodo

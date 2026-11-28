@@ -30,7 +30,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum, IntEnum
-from typing import Callable, NoReturn, Sequence
+from typing import Callable, Collection, NoReturn, Sequence
 
 __all__ = [
     # Metadata
@@ -63,6 +63,7 @@ __all__ = [
     "SPACE_ARG_PATTERNS",
     "LEGACY_LOGIC_OPS",
     "VALID_FLAG_NAMES",
+    "LINT_CODES",
     # Section 2: Exception Hierarchy
     "AltodoError",
     "CliUsageError",
@@ -119,7 +120,9 @@ __all__ = [
     "plan_move_done",
     "execute_move_done",
     # Section 6: Lint & CLI Entrypoint
+    "validate_lint_ignore_codes",
     "lint_document",
+    "lint_documents",
     "main",
 ]
 
@@ -294,6 +297,24 @@ SPACE_ARG_PATTERNS: frozenset[str] = frozenset(
 LEGACY_LOGIC_OPS: frozenset[str] = frozenset({"and", "or", "not"})
 
 VALID_FLAG_NAMES: frozenset[str] = frozenset({"star", "priority"})
+
+LINT_CODES: frozenset[str] = frozenset(
+    {
+        "done-missing-timestamp",
+        "open-with-done-tag",
+        "duplicate-id",
+        "dangling-dep",
+        "invalid-indent",
+        "invalid-task-syntax",
+        "unclosed-comment-fence",
+        "unclosed-code-fence",
+        "empty-id",
+        "circular-dep",
+        "empty-seq-tasks",
+        "invalid-date",
+        "duplicate-done-tag",
+    }
+)
 
 
 # ============================================================================
@@ -2541,6 +2562,7 @@ class MovePlan:
     source_stat_sig: tuple[int, int, int] | None = None
     done_stat_sig: tuple[int, int, int] | None = None
     skip_stats: SkipStats = SkipStats()
+    deduplicated_count: int = 0
 
 
 def validate_done_suffix(suffix: str) -> str:
@@ -3059,15 +3081,41 @@ def _trim_trailing_blank_pos(lines: list[str], limit_idx: int, min_idx: int) -> 
     return pos
 
 
-def build_updated_done_lines(
+def _dedup_trailing_entries(
+    existing_slice: list[str],
+    entry_groups: list[list[str]],
+) -> tuple[list[str], int]:
+    """セクション末尾と完全一致する先頭連続エントリ群を重複として除外し、残り行と重複件数を返す。"""
+    prefixes: list[list[str]] = []
+    acc: list[str] = []
+    for grp in entry_groups:
+        acc = acc + grp
+        prefixes.append(acc)
+
+    ex_len = len(existing_slice)
+    matched_k = 0
+    for k in range(len(entry_groups), 0, -1):
+        cand = prefixes[k - 1]
+        c_len = len(cand)
+        if c_len <= ex_len and existing_slice[ex_len - c_len :] == cand:
+            matched_k = k
+            break
+
+    remaining: list[str] = []
+    for grp in entry_groups[matched_k:]:
+        remaining.extend(grp)
+    return remaining, matched_k
+
+
+def _build_updated_done_lines_with_dedup(
     done_lines: list[str],
     entries: list[MovableEntry],
     *,
     date_format: str = DEFAULT_DATE_FORMAT,
-) -> list[str]:
-    """移動対象エントリをすべて反映した done ファイルの新しい行リストを O(N + E) で構築する。"""
+) -> tuple[list[str], int]:
+    """移動対象エントリを反映した done 行リストと、末尾一致で重複スキップしたエントリ件数を返す。"""
     if not entries:
-        return list(done_lines)
+        return list(done_lines), 0
 
     done_doc = parse_document(done_lines, date_format=date_format)
     blank_after_heading = _detect_blank_after_heading_style(done_doc)
@@ -3077,16 +3125,16 @@ def build_updated_done_lines(
         if heading.path not in path_to_heading:
             path_to_heading[heading.path] = heading
 
-    direct_inserts: dict[int, list[str]] = {}
+    direct_groups: dict[int, list[list[str]]] = {}
     sub_trees: dict[int, dict[tuple[int, str], _NewHeadingNode]] = {}
     new_root_tree: dict[tuple[int, str], _NewHeadingNode] = {}
-    headless_lines: list[str] = []
+    headless_groups: list[list[str]] = []
 
     for entry in entries:
         target_path = entry.heading_path
         entry_lines = list(entry.lines)
         if not target_path:
-            headless_lines.extend(entry_lines)
+            headless_groups.append(entry_lines)
             continue
 
         matched_heading: HeadingInfo | None = None
@@ -3099,9 +3147,7 @@ def build_updated_done_lines(
                 break
 
         if matched_heading is not None and matched_len == len(target_path):
-            direct_inserts.setdefault(matched_heading.index, []).extend(
-                entry_lines
-            )
+            direct_groups.setdefault(matched_heading.index, []).append(entry_lines)
         elif matched_heading is not None:
             tree = sub_trees.setdefault(matched_heading.index, {})
             _add_to_new_tree(tree, target_path[matched_len:], entry_lines)
@@ -3113,24 +3159,43 @@ def build_updated_done_lines(
     # kind  0: direct_inserts（内側優先）
     # kind  1: sub_trees（内側優先）
     pos_events: dict[int, list[tuple[int, int, list[str] | dict[tuple[int, str], _NewHeadingNode]]]] = {}
+    dedup_count = 0
 
     trailing_headless: list[str] = []
-    if headless_lines:
+    if headless_groups:
         if done_doc.headings:
             first_h_line = done_doc.headings[0].line_idx
             h_pos = _trim_trailing_blank_pos(
                 done_lines, first_h_line, done_doc.front_matter_lines
             )
-            pos_events.setdefault(h_pos, []).append((-1, 0, headless_lines))
+            existing_headless = done_lines[done_doc.front_matter_lines : h_pos]
+            headless_lines, skipped = _dedup_trailing_entries(
+                existing_headless, headless_groups
+            )
+            dedup_count += skipped
+            if headless_lines:
+                pos_events.setdefault(h_pos, []).append((-1, 0, headless_lines))
         else:
+            h_end = _trim_trailing_blank_pos(
+                done_lines, len(done_lines), done_doc.front_matter_lines
+            )
+            existing_headless = done_lines[done_doc.front_matter_lines : h_end]
+            headless_lines, skipped = _dedup_trailing_entries(
+                existing_headless, headless_groups
+            )
+            dedup_count += skipped
             trailing_headless = headless_lines
 
-    for h_idx, lines_to_add in direct_inserts.items():
+    for h_idx, groups in direct_groups.items():
         h = done_doc.headings[h_idx]
         pos = _trim_trailing_blank_pos(
             done_lines, h.direct_end + 1, h.content_start
         )
-        pos_events.setdefault(pos, []).append((0, -h_idx, lines_to_add))
+        existing_section = done_lines[h.content_start : pos]
+        lines_to_add, skipped = _dedup_trailing_entries(existing_section, groups)
+        dedup_count += skipped
+        if lines_to_add:
+            pos_events.setdefault(pos, []).append((0, -h_idx, lines_to_add))
 
     for h_idx, tree in sub_trees.items():
         h = done_doc.headings[h_idx]
@@ -3185,7 +3250,20 @@ def build_updated_done_lines(
             )
         )
 
-    return result
+    return result, dedup_count
+
+
+def build_updated_done_lines(
+    done_lines: list[str],
+    entries: list[MovableEntry],
+    *,
+    date_format: str = DEFAULT_DATE_FORMAT,
+) -> list[str]:
+    """移動対象エントリをすべて反映した done ファイルの新しい行リストを O(N + E) で構築する。"""
+    updated, _ = _build_updated_done_lines_with_dedup(
+        done_lines, entries, date_format=date_format
+    )
+    return updated
 
 
 def serialize_lines(
@@ -3334,7 +3412,7 @@ def plan_move_done(
         # 新規 done ファイルは元ファイルの改行コードおよび BOM を引き継ぐ
         done_lines, done_nl, done_bom = [], src_nl, src_bom
 
-    new_done_lines = build_updated_done_lines(
+    new_done_lines, dedup_count = _build_updated_done_lines_with_dedup(
         done_lines, entries, date_format=date_format
     )
     new_source_lines = build_updated_source_lines(src_lines, entries)
@@ -3356,6 +3434,7 @@ def plan_move_done(
         source_stat_sig=source_sig,
         done_stat_sig=done_sig,
         skip_stats=skip_stats,
+        deduplicated_count=dedup_count,
     )
 
 
@@ -3396,18 +3475,25 @@ def execute_move_done(
         has_bom=plan.source_has_bom,
     )
 
-    # ステップ 3: done ファイル更新（失敗時は両ファイル無変更）
-    atomic_write_bytes(plan.real_done_path, done_bytes)
+    # ステップ 3: done ファイル更新（全件が done 末尾に既存の場合は再書き込みを省略）
+    done_written = False
+    if not (plan.done_exists and plan.deduplicated_count == count):
+        atomic_write_bytes(plan.real_done_path, done_bytes)
+        done_written = True
 
     # ステップ 4: 元ファイル更新（失敗時は done 更新済み・元未更新を明示通知）
     try:
         atomic_write_bytes(plan.real_source_path, source_bytes)
     except FileOperationError as exc:
+        if done_written:
+            raise FileOperationError(
+                f"{plan.source_path}: done ファイル ({plan.done_path}) は更新済みですが、"
+                f"元ファイルの更新に失敗しました ({exc.message})",
+                hint="タスク消失防止のため done ファイルは保持されています。"
+                "再実行すると重複追記を回避して元ファイルから削除されます。",
+            ) from exc
         raise FileOperationError(
-            f"{plan.source_path}: done ファイル ({plan.done_path}) は更新済みですが、"
-            f"元ファイルの更新に失敗しました ({exc.message})",
-            hint="タスク消失防止のため done ファイルは保持されています。"
-            "元ファイルと done ファイルの重複を確認してください。",
+            f"{plan.source_path}: 元ファイルの更新に失敗しました ({exc.message})"
         ) from exc
 
     return count
@@ -3422,6 +3508,7 @@ def execute_move_done(
 _SUSPECT_UPPER_TASK_RE = re.compile(r"^[ ]*\[[XAW]\](?: |$)")
 _SUSPECT_NOSPACE_TASK_RE = re.compile(r"^[ ]*\[[x@w~ ]\][^( \t]")
 _SUSPECT_TAB_TASK_RE = re.compile(r"^[ ]*\t+[ ]*(?:\[[x@w~ ]\]|///)")
+_EMPTY_ID_TAG_RE = re.compile(r'(?:^|[ \t])#id:(?:"")?(?=$|[ \t])', re.IGNORECASE)
 _AMBIGUOUS_SPACE_PAT_RE = re.compile(
     r"\s+(?:and|or)\s+(?:not\s+)?(?:"
     + "|".join(f"{p}:" for p in sorted(ARG_PATTERNS, key=len, reverse=True))
@@ -3431,8 +3518,70 @@ _AMBIGUOUS_SPACE_PAT_RE = re.compile(
 )
 
 
-def lint_document(doc: ParsedDocument) -> list[LintIssue]:
-    """ParsedDocument の構文・整合性の問題（8 種）を 1 パス O(N) で検出する。"""
+def validate_lint_ignore_codes(raw_codes: Sequence[str]) -> frozenset[str]:
+    """lint --ignore 引数（複数・カンマ区切り可）を検証してコード集合へ正規化する。"""
+    result: set[str] = set()
+    for item in raw_codes:
+        for part in item.split(","):
+            code = part.strip()
+            if not code:
+                raise CliUsageError("--ignore に空のコードは指定できません。")
+            if code not in LINT_CODES:
+                valid = ", ".join(sorted(LINT_CODES))
+                raise CliUsageError(
+                    f"--ignore に未知の検査コード '{code}' が指定されました。"
+                    f"有効なコード: {valid}"
+                )
+            result.add(code)
+    return frozenset(result)
+
+
+def _has_path_in_graph(
+    graph: dict[str, set[str]], start: str, target: str
+) -> bool:
+    """有向グラフ graph 上で start から target へ到達可能か非再帰 DFS で判定する。"""
+    if start == target:
+        return True
+    visited: set[str] = {start}
+    stack: list[str] = [start]
+    while stack:
+        node = stack.pop()
+        for nxt in graph.get(node, ()):
+            if nxt == target:
+                return True
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append(nxt)
+    return False
+
+
+def _collect_doc_id_and_dep_info(
+    doc: ParsedDocument,
+) -> tuple[list[tuple[int, str]], list[tuple[int, str, list[str]]]]:
+    """文書内の #id 定義一覧と、各行の (line_no, dep_id, row_ids) を抽出する。"""
+    id_defs: list[tuple[int, str]] = []
+    dep_refs: list[tuple[int, str, list[str]]] = []
+    for info in doc.lines:
+        if info.kind not in (LineKind.TASK, LineKind.COMMENT):
+            continue
+        ln = info.line_idx + 1
+        tags = doc.line_tags(info.line_idx)
+        row_ids: list[str] = []
+        row_deps: list[str] = []
+        for name, val in tags:
+            nl = name.lower()
+            if nl == "id" and val:
+                id_defs.append((ln, val))
+                row_ids.append(val)
+            elif nl == "dep" and val:
+                row_deps.append(val)
+        for dep_id in row_deps:
+            dep_refs.append((ln, dep_id, row_ids))
+    return id_defs, dep_refs
+
+
+def _lint_local_checks(doc: ParsedDocument) -> list[LintIssue]:
+    """単一文書内で完結する構文・日付・フラグ検査を実行する。"""
     issues: list[LintIssue] = []
 
     if doc.unclosed_top_fence_idx is not None:
@@ -3452,8 +3601,12 @@ def lint_document(doc: ParsedDocument) -> list[LintIssue]:
             )
         )
 
-    seen_ids: dict[str, int] = {}
-    deps: list[tuple[int, str]] = []
+    parents_with_child: set[int] = {
+        info.parent_task_idx
+        for info in doc.lines
+        if info.kind == LineKind.TASK and info.parent_task_idx is not None
+    }
+    start_re, due_re, date_order = _get_date_extract_regexes(doc.date_format)
 
     for info in doc.lines:
         ln = info.line_idx + 1
@@ -3466,24 +3619,73 @@ def lint_document(doc: ParsedDocument) -> list[LintIssue]:
                         message=f"インデント幅 {info.indent} が 4 の倍数ではありません。",
                     )
                 )
+            masked_raw = doc._masked_raw(info.line_idx)
+            if _EMPTY_ID_TAG_RE.search(masked_raw):
+                issues.append(
+                    LintIssue(
+                        line_no=ln,
+                        code="empty-id",
+                        message="#id タグの値が空です。",
+                    )
+                )
+
+            # 存在しない暦日チェック（開始日・期日）
+            for match in start_re.finditer(masked_raw):
+                if _groups_to_date(match.groups(), date_order) is None:
+                    issues.append(
+                        LintIssue(
+                            line_no=ln,
+                            code="invalid-date",
+                            message="開始日に存在しない日付が指定されています。",
+                        )
+                    )
+            for match in due_re.finditer(masked_raw):
+                if _groups_to_date(match.groups(), date_order) is None:
+                    issues.append(
+                        LintIssue(
+                            line_no=ln,
+                            code="invalid-date",
+                            message="期日に存在しない日付が指定されています。",
+                        )
+                    )
+
             tags = doc.line_tags(info.line_idx)
+            done_tag_count = 0
+            has_seq_tasks = False
             for name, val in tags:
                 nl = name.lower()
-                if nl == "id" and val:
-                    if val in seen_ids:
+                if nl == "done" and val is not None:
+                    done_tag_count += 1
+                elif nl == "seq-tasks" and val is None:
+                    has_seq_tasks = True
+                elif nl in ("group-due", "group-start") and val is not None:
+                    if parse_date_with_format(val, doc.date_format) is None:
                         issues.append(
                             LintIssue(
                                 line_no=ln,
-                                code="duplicate-id",
-                                message=f"#id:{val} が {seen_ids[val]} 行目と重複しています。",
+                                code="invalid-date",
+                                message=f"#{name}:{val} に有効な日付が指定されていません。",
                             )
                         )
-                    else:
-                        seen_ids[val] = ln
-                elif nl == "dep" and val:
-                    deps.append((ln, val))
+
+            if done_tag_count > 1:
+                issues.append(
+                    LintIssue(
+                        line_no=ln,
+                        code="duplicate-done-tag",
+                        message="同一行に #done タグが複数付いています。",
+                    )
+                )
 
             if info.kind == LineKind.TASK:
+                if has_seq_tasks and info.line_idx not in parents_with_child:
+                    issues.append(
+                        LintIssue(
+                            line_no=ln,
+                            code="empty-seq-tasks",
+                            message="#seq-tasks が付いていますが子タスクがありません。",
+                        )
+                    )
                 done_val = extract_done_tag_value(tags)
                 if info.state in FINISHED_STATES:
                     if done_val is None or doc.line_done_date(info.line_idx) is None:
@@ -3530,18 +3732,110 @@ def lint_document(doc: ParsedDocument) -> list[LintIssue]:
                     )
                 )
 
-    for dep_ln, dep_id in deps:
-        if dep_id not in seen_ids:
-            issues.append(
-                LintIssue(
-                    line_no=dep_ln,
-                    code="dangling-dep",
-                    message=f"#dep:{dep_id} の参照先 #id が文書内に存在しません。",
-                )
-            )
-
-    issues.sort(key=lambda item: (item.line_no, item.code))
     return issues
+
+
+def lint_documents(
+    docs: Sequence[tuple[str, ParsedDocument]],
+    *,
+    ref_docs: Sequence[tuple[str, ParsedDocument]] = (),
+    ignore_codes: Collection[str] = (),
+) -> list[tuple[str, LintIssue]]:
+    """複数文書を 1 つの共有 ID 名前空間として検査する（ref_docs は参照解決専用）。"""
+    ignored = frozenset(ignore_codes)
+    # 共有 ID テーブルと依存グラフを構築（検査対象 → 参照専用の順で先行定義を記録）
+    seen_target_ids: dict[str, tuple[str, int]] = {}
+    ref_ids: dict[str, tuple[str, int]] = {}
+    dep_graph: dict[str, set[str]] = {}
+
+    for ref_label, ref_doc in ref_docs:
+        id_defs, dep_refs = _collect_doc_id_and_dep_info(ref_doc)
+        for ln, val in id_defs:
+            ref_ids.setdefault(val, (ref_label, ln))
+        for _ln, dep_id, row_ids in dep_refs:
+            for src_id in row_ids:
+                dep_graph.setdefault(src_id, set()).add(dep_id)
+
+    per_doc_info: list[
+        tuple[str, ParsedDocument, list[tuple[int, str]], list[tuple[int, str, list[str]]]]
+    ] = []
+    per_doc_issues: list[tuple[str, list[LintIssue]]] = []
+
+    for label, doc in docs:
+        local_issues = _lint_local_checks(doc)
+        id_defs, dep_refs = _collect_doc_id_and_dep_info(doc)
+        for ln, val in id_defs:
+            if val in seen_target_ids:
+                prev_label, prev_ln = seen_target_ids[val]
+                if prev_label == label:
+                    msg = f"#id:{val} が {prev_ln} 行目と重複しています。"
+                else:
+                    msg = f"#id:{val} が {prev_label}:{prev_ln} と重複しています。"
+                local_issues.append(
+                    LintIssue(line_no=ln, code="duplicate-id", message=msg)
+                )
+            elif val in ref_ids:
+                ref_label, ref_ln = ref_ids[val]
+                local_issues.append(
+                    LintIssue(
+                        line_no=ln,
+                        code="duplicate-id",
+                        message=f"#id:{val} が参照ファイル {ref_label}:{ref_ln} と重複しています。",
+                    )
+                )
+            else:
+                seen_target_ids[val] = (label, ln)
+        for _ln, dep_id, row_ids in dep_refs:
+            for src_id in row_ids:
+                dep_graph.setdefault(src_id, set()).add(dep_id)
+        per_doc_info.append((label, doc, id_defs, dep_refs))
+        per_doc_issues.append((label, local_issues))
+
+    all_ids: set[str] = set(seen_target_ids) | set(ref_ids)
+    results: list[tuple[str, LintIssue]] = []
+
+    for (label, _doc, _id_defs, dep_refs), (_lbl, issues) in zip(
+        per_doc_info, per_doc_issues
+    ):
+        for dep_ln, dep_id, row_ids in dep_refs:
+            if dep_id not in all_ids:
+                issues.append(
+                    LintIssue(
+                        line_no=dep_ln,
+                        code="dangling-dep",
+                        message=f"#dep:{dep_id} の参照先 #id が存在しません。",
+                    )
+                )
+            else:
+                for src_id in row_ids:
+                    if _has_path_in_graph(dep_graph, dep_id, src_id):
+                        issues.append(
+                            LintIssue(
+                                line_no=dep_ln,
+                                code="circular-dep",
+                                message=f"#id:{src_id} と #dep:{dep_id} の間に循環依存があります。",
+                            )
+                        )
+                        break
+
+        filtered = [item for item in issues if item.code not in ignored]
+        filtered.sort(key=lambda item: (item.line_no, item.code))
+        for item in filtered:
+            results.append((label, item))
+
+    return results
+
+
+def lint_document(
+    doc: ParsedDocument, *, ignore_codes: Collection[str] = ()
+) -> list[LintIssue]:
+    """単一 ParsedDocument の構文・整合性の問題（13 種）を検出する。"""
+    return [
+        issue
+        for _label, issue in lint_documents(
+            [("<doc>", doc)], ignore_codes=ignore_codes
+        )
+    ]
 
 
 def _warn_if_ambiguous_space_pattern(pattern: str) -> None:
@@ -3869,7 +4163,23 @@ def _build_parser() -> _StrictArgumentParser:
         "--date-format",
         dest="date_format",
         default=DEFAULT_DATE_FORMAT,
-        help=f"#done の日付フォールバック書式（既定: {date_fmt_help}）",
+        help=f"#done および日付検査の書式（既定: {date_fmt_help}）",
+    )
+    p_lint.add_argument(
+        "--ref",
+        dest="ref_files",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="#id / #dep 解決のみに参照する補助 .altodo ファイル（複数指定可。自身の警告は出さない）",
+    )
+    p_lint.add_argument(
+        "--ignore",
+        dest="ignore_codes",
+        action="append",
+        default=[],
+        metavar="CODE",
+        help="無視する検査コード（複数指定・カンマ区切り可）",
     )
 
     return parser
@@ -3909,8 +4219,13 @@ def _run_move_done(args: argparse.Namespace) -> int:
     moved_count = execute_move_done(plan, dry_run=args.dry_run)
 
     if args.dry_run:
+        dedup_note = (
+            f" ({plan.deduplicated_count} already in done file, would skip duplicate append)"
+            if plan.deduplicated_count > 0
+            else ""
+        )
         sys.stdout.write(
-            f"[dry-run] Would move {moved_count} task(s) to {plan.done_path}\n"
+            f"[dry-run] Would move {moved_count} task(s) to {plan.done_path}{dedup_note}\n"
         )
         if args.verbose and plan.entries:
             for entry in plan.entries:
@@ -3927,8 +4242,13 @@ def _run_move_done(args: argparse.Namespace) -> int:
         if moved_count == 0:
             sys.stdout.write("Moved 0 task(s) (no files modified)\n")
         else:
+            dedup_note = (
+                f" ({plan.deduplicated_count} already in done file, skipped duplicate append)"
+                if plan.deduplicated_count > 0
+                else ""
+            )
             sys.stdout.write(
-                f"Moved {moved_count} task(s) to {plan.done_path}\n"
+                f"Moved {moved_count} task(s) to {plan.done_path}{dedup_note}\n"
             )
         if plan.skip_stats.total > 0:
             sys.stdout.write(_format_skip_summary(plan.skip_stats) + "\n")
@@ -4093,18 +4413,22 @@ def _run_filter(args: argparse.Namespace) -> int:
 def _run_lint(args: argparse.Namespace) -> int:
     """lint サブコマンドを実行する（問題 0 件=終了コード 0、1 件以上=終了コード 1）。"""
     validate_date_format(args.date_format)
+    ignored = validate_lint_ignore_codes(args.ignore_codes)
     input_paths = args.files if args.files else ["-"]
-    total_issues = 0
+    docs: list[tuple[str, ParsedDocument]] = []
     for path in input_paths:
         label = "<stdin>" if path == "-" else path
-        doc = _load_input_document(path, args.date_format)
-        issues = lint_document(doc)
-        for issue in issues:
-            sys.stdout.write(
-                f"{label}:{issue.line_no}: {issue.code}: {issue.message}\n"
-            )
-        total_issues += len(issues)
-    return int(ExitCode.OK if total_issues == 0 else ExitCode.RUNTIME_ERROR)
+        docs.append((label, _load_input_document(path, args.date_format)))
+    ref_docs: list[tuple[str, ParsedDocument]] = []
+    for ref_path in args.ref_files:
+        ref_label = "<stdin>" if ref_path == "-" else ref_path
+        ref_docs.append((ref_label, _load_input_document(ref_path, args.date_format)))
+    results = lint_documents(docs, ref_docs=ref_docs, ignore_codes=ignored)
+    for label, issue in results:
+        sys.stdout.write(
+            f"{label}:{issue.line_no}: {issue.code}: {issue.message}\n"
+        )
+    return int(ExitCode.OK if not results else ExitCode.RUNTIME_ERROR)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -19,6 +19,8 @@ from altodo import (
     FileOperationError,
     MovePreconditionError,
     MoveUnit,
+    _build_updated_done_lines_with_dedup,
+    _dedup_trailing_entries,
     _extract_movable_with_stats,
     _trim_trailing_blank_pos,
     build_updated_done_lines,
@@ -496,6 +498,96 @@ class TestMoverFileOperations(unittest.TestCase):
             self.assertIsNotNone(cm.exception.hint)
             self.assertEqual(done.read_text(encoding="utf-8"), "[x] a\n")
             self.assertEqual(src.read_text(encoding="utf-8"), "[x] a\n[ ] b\n")
+
+            # N2: 途中失敗後の再実行で done へ二重追記せず元ファイルのみ削除（冪等性）
+            retry_plan = plan_move_done(str(src))
+            self.assertEqual(retry_plan.deduplicated_count, 1)
+            self.assertEqual(retry_plan.new_done_lines, ("[x] a",))
+            replace_calls: list[str] = []
+
+            def track_replace(a: str, b: str) -> None:
+                replace_calls.append(b)
+                real_replace(a, b)
+
+            with mock.patch("os.replace", side_effect=track_replace):
+                moved_retry = execute_move_done(retry_plan)
+            self.assertEqual(moved_retry, 1)
+            # done ファイルは再書き込みを省略し、元ファイルのみ置換
+            self.assertEqual(len(replace_calls), 1)
+            self.assertEqual(done.read_text(encoding="utf-8"), "[x] a\n")
+            self.assertEqual(src.read_text(encoding="utf-8"), "[ ] b\n")
+
+            # 全件重複スキップ時に元ファイル書き込みのみ失敗した場合は done 更新済み文言を出さない
+            src.write_text("[x] a\n[ ] b\n", encoding="utf-8")
+            retry_fail_plan = plan_move_done(str(src))
+            with mock.patch("os.replace", side_effect=OSError("src failed")):
+                with self.assertRaises(FileOperationError) as cm2:
+                    execute_move_done(retry_fail_plan)
+            self.assertNotIn("更新済み", cm2.exception.message)
+
+    def test_dedup_trailing_entries_and_section_boundaries(self) -> None:
+        # _dedup_trailing_entries の全境界検証
+        self.assertEqual(_dedup_trailing_entries([], [["[x] a"]]), (["[x] a"], 0))
+        self.assertEqual(_dedup_trailing_entries(["[x] a"], []), ([], 0))
+        # c_len == ex_len で完全一致
+        self.assertEqual(_dedup_trailing_entries(["[x] a"], [["[x] a"]]), ([], 1))
+        # c_len > ex_len の 2 件うち先頭 1 件のみ末尾一致
+        self.assertEqual(
+            _dedup_trailing_entries(["[x] a"], [["[x] a"], ["[x] b"]]),
+            (["[x] b"], 1),
+        )
+        # 2 件連続で末尾一致
+        self.assertEqual(
+            _dedup_trailing_entries(
+                ["[x] old", "[x] a", "[x] b"], [["[x] a"], ["[x] b"]]
+            ),
+            ([], 2),
+        )
+        # 末尾不一致
+        self.assertEqual(
+            _dedup_trailing_entries(["[x] old"], [["[x] a"]]),
+            (["[x] a"], 0),
+        )
+
+        # 見出し付きセクション＋見出しあり done 先頭の見出しなし領域の重複スキップ
+        src_doc = parse_document(
+            [
+                "[x] h1",
+                "[x] h2",
+                "# Work",
+                "[x] w1",
+                "    detail",
+                "[x] w2",
+            ]
+        )
+        entries = extract_movable_entries(src_doc)
+        done_existing = [
+            "[x] h1",
+            "",
+            "# Work",
+            "",
+            "[x] w1",
+            "    detail",
+        ]
+        updated, dedup = _build_updated_done_lines_with_dedup(done_existing, entries)
+        self.assertEqual(dedup, 2)
+        self.assertEqual(
+            updated,
+            [
+                "[x] h1",
+                "[x] h2",
+                "",
+                "# Work",
+                "",
+                "[x] w1",
+                "    detail",
+                "[x] w2",
+            ],
+        )
+        # すでに全件が末尾に一致していれば done 行リスト無変更
+        updated2, dedup2 = _build_updated_done_lines_with_dedup(updated, entries)
+        self.assertEqual(dedup2, 4)
+        self.assertEqual(updated2, updated)
 
 
 if __name__ == "__main__":

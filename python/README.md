@@ -209,17 +209,26 @@ python3 altodo.py move-done todo.altodo --unit line
 - 見出し階層パス保持: 移動元タスクを包含する全親見出し（Setext は ATX へ正規化、コードブロック内 `#` と YAML front matter は除外）を done ファイル上で最長一致照合し、既存セクション配下または不足見出し（既存が見出し直後空行スタイルなら空行も自動追従）を補って挿入する。見出しなしのタスクは done ファイル先頭（最初の見出し直前）の見出しなし領域へ配置する
 - 未閉じコメントフェンス保護: 複数行コメント内のコードフェンスに対応する閉じフェンスがない場合、通常コメント行として扱い後続の見出し・未完了タスクを巻き込まない
 - `#done` タイムゾーン解釈: オフセット付き ISO 8601（`Z`・`±HH:MM`・`±HHMM`・`±HH`、任意桁小数秒）および 9 桁以上の Unix 秒はローカルタイムゾーンの暦日へ変換してから `--after-days` を判定する
-- 原子的更新と同時編集保護: 元ファイル・done ファイル双方の親ディレクトリ権限を事前検証し、読み込み時のファイル指紋（mtime・サイズ・inode）を書き込み直前に再確認して外部編集を検知する。`done ファイル → 元ファイル` の順に一時ファイル + `fsync` + `os.replace` で実体ファイルを置換し、既存パーミッション（新規 done は `0o666 & ~umask`）・改行コード（新規 done は元ファイルから引き継ぎ）・UTF-8 BOM を保持する
+- 原子的更新と同時編集保護: 元ファイル・done ファイル双方の親ディレクトリ権限を事前検証し、読み込み時のファイル指紋（mtime・サイズ・inode）を書き込み直前に再確認して外部編集を検知する。`done ファイル → 元ファイル` の順に一時ファイル + `fsync` + `os.replace` で実体ファイルを置換し、既存パーミッション（新規 done は `0o666 & ~umask`）・改行コード（新規 done は元ファイルから引き継ぎ）・UTF-8 BOM を保持する。なお、`os.replace` による置換はシンボリックリンク先を維持するが、ハードリンクは別 inode へ切り離される
+- 途中失敗後の冪等な再実行: done ファイル更新成功後に元ファイル更新が失敗して再実行した場合、対象セクション末尾に同一ブロックが既に存在すれば done ファイルへの重複追記をスキップし、元ファイルからの削除のみを行う（`-v` / `--dry-run` 時にスキップ件数を表示）
 - 0 件時の無変更: 移動対象が 0 件の場合、元ファイル・done ファイルのいずれも作成・更新しない（`-v` 指定時は `Moved 0 task(s) (no files modified)` を表示）
 
 
 ## `lint` サブコマンド
 
 ```text
-python3 altodo.py lint [FILE...] [--date-format FMT]
+python3 altodo.py lint [FILE...] [--ref FILE]... [--ignore CODE]... [--date-format FMT]
 ```
 
-構文・整合性の問題（`unclosed-code-fence`・`unclosed-comment-fence`・`done-missing-timestamp`・`open-with-done-tag`・`duplicate-id`・`dangling-dep`・`invalid-indent`・`invalid-task-syntax`）を検出して `FILE:LINE: CODE: MESSAGE` 形式で出力する。問題 0 件は終了コード `0`、1 件以上は終了コード `1` を返す。
+複数ファイルを指定した場合、すべての入力ファイルを 1 つの共有 ID 名前空間として検査する（別ファイル間の `#dep` 解決およびファイル間の `duplicate-id`・`circular-dep` 検出に対応）。`--ref FILE`（複数指定可）は `#id` / `#dep` の参照解決のみに用い、参照ファイル自身の警告は出力しない。`--ignore CODE`（複数指定・カンマ区切り可）で指定した検査コードを除外でき、問題 0 件は終了コード `0`、1 件以上は `1`、未知コード指定は `2` を返す。
+
+検出する 13 種の検査コード:
+
+- `unclosed-code-fence` / `unclosed-comment-fence`: 未閉じのトップレベルまたは複数行コメント内コードフェンス
+- `done-missing-timestamp` / `open-with-done-tag` / `duplicate-done-tag`: 終了タスクの `#done` 不備、未完了タスクの `#done`、同一行の `#done` 重複
+- `empty-id` / `duplicate-id` / `dangling-dep` / `circular-dep`: 空 `#id:`、`#id` 重複、未定義 `#dep`、循環 `#dep`
+- `empty-seq-tasks` / `invalid-date`: 子タスクのない `#seq-tasks`、開始日・期日・`#group-start`・`#group-due` の存在しない日付
+- `invalid-indent` / `invalid-task-syntax`: 4 の倍数以外のインデント、タブインデント・大文字状態・状態マーク直後の空白欠落
 
 
 ## 終了コードとトラブルシューティング

@@ -258,7 +258,7 @@ Tags start with `#` and must match the regular expression `[-_a-zA-Z0-9]+` for A
 However, by enclosing only the value in double quotes (`"`), characters other than ASCII, and half-width spaces, can be used in the value.
 Tags can be embedded in the body or in headings.
 Multiple tags can be specified for a task.
-Space before and after tag is required. However, if a tag comes at the end of a line, the space at the end of the line is not required.
+Whitespace (half-width space or tab) before and after a tag is required (not required at line start or end).
 Tags can be key-value type properties in the format `#key:value`.
 
 __Example__
@@ -276,7 +276,7 @@ __Example__
 #### 3.5.2 Start Date and Due Date
 
 Start date and due date can be specified for a task. Date notation is in `YYYY-MM-DD` format, but any format can be specified. For example, `YYYY/MM/DD` format.
-Space before and after start date and due date is required. However, if a date comes at the end of a line, the space at the end of the line is not required.
+Whitespace (half-width space or tab) before and after start date and due date is required (not required at line start or end).
 
 - Start date specification: `YYYY-MM-DD ->`
 - Due date specification: `-> YYYY-MM-DD`
@@ -332,7 +332,7 @@ Isolated tasks without dependencies may occur when the dependency is completed a
 #### 3.6.3 Person/Location Tag @person
 
 A special tag representing a person or location. After `@`, specify any string (excluding spaces).
-Space before and after tag is required. However, if a tag comes at the end of a line, the space at the end of the line is not required.
+Whitespace (half-width space or tab) before and after a tag is required (not required at line start or end).
 
 __Example__
 

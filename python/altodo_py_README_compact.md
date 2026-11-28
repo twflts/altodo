@@ -8,7 +8,7 @@ Companion to `altodo_spec_compact.md` (format rules). Full specification: `doc/s
 
 - `filter`: read-only; prints matching lines or tag values to stdout (LF); supports multiple files or stdin
 - `move-done`: destructive; moves finished tasks (`[x]`, `[~]`) to a done file. Always preview with `--dry-run -v` before mutating important files
-- `lint`: read-only; detects unclosed fences, missing `#done`, open tasks with `#done`, duplicate `#id`, dangling `#dep`, bad indent/task syntax (exit `0` clean, `1` issues)
+- `lint`: read-only; detects 13 issue codes (`unclosed-code-fence`, `unclosed-comment-fence`, `done-missing-timestamp`, `open-with-done-tag`, `duplicate-done-tag`, `empty-id`, `duplicate-id`, `dangling-dep`, `circular-dep`, `empty-seq-tasks`, `invalid-date`, `invalid-indent`, `invalid-task-syntax`). Multiple `FILE` args share one `#id`/`#dep` namespace; `--ref FILE` (repeatable) resolves `#id`/`#dep` without linting the ref file; `--ignore CODE` (repeatable/comma-separated) suppresses codes (exit `0` clean, `1` issues, `2` unknown code)
 - Global: `--version` prints version; argparse option abbreviation is disabled (`allow_abbrev=False`)
 
 ```bash
@@ -25,8 +25,9 @@ python3 altodo.py filter todo.altodo todo_done.altodo --print-tag id
 python3 altodo.py move-done todo.altodo --dry-run -v
 python3 altodo.py move-done todo.altodo -o todo_done.altodo --after-days 7 -v
 
-# Lint file(s) before/after edits
-python3 altodo.py lint todo.altodo
+# Lint with done file as ID reference only (or suppress specific codes)
+python3 altodo.py lint todo.altodo --ref todo_done.altodo
+python3 altodo.py lint todo.altodo --ignore dangling-dep
 ```
 
 
@@ -114,7 +115,7 @@ python3 altodo.py move-done FILE [OPTIONS]
 - Preserves full parent heading path (ATX & Setext normalized to ATX; `#` inside code fences and YAML front matter ignored; follows blank-line-after-heading style of existing done file). Headless tasks go to top (before first heading)
 - Unclosed comment code fences are treated as plain comment text (never swallow following headings or open tasks)
 - `#done` resolution: offset ISO 8601 (`Z`/`±HH:MM`/`±HHMM`/`±HH`, arbitrary fractional seconds) and 9+ digit Unix timestamps convert to local calendar date; naive ISO 8601 uses written date
-- Atomic write order: `done file -> source file` with pre-write concurrent-edit check (mtime/size/inode). Preserves symlink target, mode (new done uses `0o666 & ~umask`), LF/CRLF (new done inherits source), trailing newline, and UTF-8 BOM
+- Atomic write order: `done file -> source file` with pre-write concurrent-edit check (mtime/size/inode). Preserves symlink target (hard links are unlinked on `os.replace`), mode (new done uses `0o666 & ~umask`), LF/CRLF (new done inherits source), trailing newline, and UTF-8 BOM. If a retry occurs after a partial failure where entries already match the target section tail of the done file, duplicate append is skipped automatically
 
 
 ## Exit Codes & Agent Pitfalls
