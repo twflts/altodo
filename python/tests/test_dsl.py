@@ -17,10 +17,12 @@ from altodo import (
     FilterConfig,
     MultilineMode,
     TaskState,
+    _unquote_single_arg,
     combine_predicates,
     compile_dsl,
     compile_single_pattern,
     compute_display_lines,
+    count_by_group,
     count_matches,
     format_output_lines,
     is_expression_syntax,
@@ -29,6 +31,7 @@ from altodo import (
     parse_state_option,
     parse_today_option,
     split_legacy_logic_args,
+    validate_count_by,
     validate_week_start,
 )
 
@@ -576,6 +579,76 @@ class TestShortcutsAndDisplayContext(unittest.TestCase):
         self.assertEqual(
             compute_display_lines(doc_par, [3], context=DisplayContext.PARENTS),
             [0, 1, 2, 3],
+        )
+
+    def test_single_arg_unquoting_and_count_by(self) -> None:
+        # N4: 単独指定の kind:"..." 引用符解除と境界
+        self.assertEqual(_unquote_single_arg('"u1"'), "u1")
+        self.assertEqual(_unquote_single_arg('""'), "")
+        self.assertEqual(_unquote_single_arg('"'), '"')
+        self.assertEqual(_unquote_single_arg('"unclosed'), '"unclosed')
+        self.assertEqual(_unquote_single_arg('"a" "b"'), '"a" "b"')
+        self.assertEqual(_unquote_single_arg(r'"say \"hi\" \\"'), 'say "hi" \\')
+        with self.assertRaises(DslSyntaxError):
+            _unquote_single_arg(r'"bad\["')
+        with self.assertRaises(DslSyntaxError):
+            _unquote_single_arg('"trailing\\"')
+
+        doc_q = parse_document(
+            [
+                '[ ] task @u1 #prio #id:A #owner:"john doe"',
+                "[x] done @u2 #done:2026-01-01",
+                '[ ] literal "unclosed here',
+            ]
+        )
+        self.assertEqual(match_document_lines(doc_q, compile_dsl('person:"u1"', CFG)), [0])
+        self.assertEqual(match_document_lines(doc_q, compile_dsl('person:"@u1"', CFG)), [0])
+        self.assertEqual(match_document_lines(doc_q, compile_dsl('tag:"prio"', CFG)), [0])
+        self.assertEqual(match_document_lines(doc_q, compile_dsl('tag:"id:A"', CFG)), [0])
+        self.assertEqual(
+            match_document_lines(doc_q, compile_dsl('tag:"owner:john doe"', CFG)), [0]
+        )
+        self.assertEqual(
+            match_document_lines(doc_q, compile_dsl('has-any-person:"u1,u9"', CFG)), [0]
+        )
+        self.assertEqual(
+            match_document_lines(doc_q, compile_dsl('text:"unclosed', CFG)), [2]
+        )
+        self.assertEqual(
+            match_document_lines(doc_q, compile_dsl(r'regexp:"^\\[ \\] task"', CFG)), [0]
+        )
+        with self.assertRaises(DslSyntaxError):
+            compile_dsl(r'regexp:"^\[ \] task"', CFG)
+
+        # 要望 8: validate_count_by & count_by_group
+        self.assertEqual(validate_count_by("state"), ("state", None))
+        self.assertEqual(validate_count_by("person"), ("person", None))
+        self.assertEqual(validate_count_by("tag:Prio"), ("tag", "prio"))
+        self.assertEqual(validate_count_by("tag:#prio"), ("tag", "prio"))
+        for bad_cb in ("unknown", "tag:", "tag:#", "tag:bad!name"):
+            with self.assertRaises(CliUsageError, msg=bad_cb):
+                validate_count_by(bad_cb)
+
+        doc_cb = parse_document(
+            [
+                "[ ] t1 @Alice #prio:high #flag",
+                "[@] t2 @alice @Bob #prio:low",
+                "[x] t3 @Bob #prio:high #done:2026-01-01",
+                "/// note @Bob #prio",
+            ]
+        )
+        all_idx = [0, 1, 2, 3]
+        self.assertEqual(
+            count_by_group([doc_cb], [all_idx], "state"),
+            [("open", 1), ("progress", 1), ("done", 1)],
+        )
+        self.assertEqual(
+            count_by_group([doc_cb], [all_idx], "person"),
+            [("Bob", 3), ("Alice", 2)],
+        )
+        self.assertEqual(
+            count_by_group([doc_cb], [all_idx], "tag:prio"),
+            [("high", 2), ("(none)", 1), ("low", 1)],
         )
 
 

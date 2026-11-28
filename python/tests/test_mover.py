@@ -16,9 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from altodo import (
     CliUsageError,
+    ExitCode,
     FileOperationError,
     MovePreconditionError,
     MoveUnit,
+    PartialMoveError,
     _build_updated_done_lines_with_dedup,
     _dedup_trailing_entries,
     _extract_movable_with_stats,
@@ -492,8 +494,11 @@ class TestMoverFileOperations(unittest.TestCase):
                 real_replace(a, b)
 
             with mock.patch("os.replace", side_effect=fail_second_replace):
-                with self.assertRaises(FileOperationError) as cm:
+                with self.assertRaises(PartialMoveError) as cm:
                     execute_move_done(plan)
+            self.assertEqual(cm.exception.exit_code, int(ExitCode.PARTIAL_FAILURE))
+            self.assertEqual(cm.exception.source_path, str(src))
+            self.assertEqual(cm.exception.done_path, str(done))
             self.assertIn("更新済み", cm.exception.message)
             self.assertIsNotNone(cm.exception.hint)
             self.assertEqual(done.read_text(encoding="utf-8"), "[x] a\n")

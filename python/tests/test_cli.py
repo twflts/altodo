@@ -378,6 +378,137 @@ class TestCliEndToEnd(unittest.TestCase):
             self.assertEqual(done2.read_text(encoding="utf-8"), "# H\n[x] a\n")
             self.assertEqual(src2.read_text(encoding="utf-8"), "# H\n[ ] b\n")
 
+    def test_n4_to_n8_and_requests_7_to_9_cli(self) -> None:
+        import json as _json
+        import os as _os
+        from unittest import mock as _mock
+        from io import StringIO
+        import altodo as _altodo
+
+        with tempfile.TemporaryDirectory() as td:
+            # N7: [~] の cancelled-missing-timestamp を個別 --ignore 可能
+            f_n7 = Path(td) / "n7.altodo"
+            f_n7.write_text("[x] done no ts\n[~] cancel no ts\n", encoding="utf-8")
+            r_n7_all = run_cli(["lint", str(f_n7)])
+            self.assertEqual(r_n7_all.returncode, 1)
+            out_n7 = r_n7_all.stdout.decode("utf-8")
+            self.assertIn("done-missing-timestamp", out_n7)
+            self.assertIn("cancelled-missing-timestamp", out_n7)
+            r_n7_ign = run_cli(
+                ["lint", str(f_n7), "--ignore", "cancelled-missing-timestamp"]
+            )
+            self.assertEqual(r_n7_ign.returncode, 1)
+            self.assertNotIn("cancelled-missing-timestamp", r_n7_ign.stdout.decode("utf-8"))
+            self.assertIn("done-missing-timestamp", r_n7_ign.stdout.decode("utf-8"))
+
+            # N8: -q 複数ファイルで先頭一致しても後続未存在ファイルのエラーを報告
+            f_ok = Path(td) / "ok.altodo"
+            f_ok.write_text("[ ] match #t\n", encoding="utf-8")
+            f_missing = Path(td) / "missing.altodo"
+            r_n8 = run_cli(["filter", str(f_ok), str(f_missing), "--tag", "t", "-q"])
+            self.assertEqual(r_n8.returncode, 1)
+
+            # 要望 7: lint 規約オプション CLI
+            f_rules = Path(td) / "rules.altodo"
+            f_rules.write_text(
+                "# H\n"
+                "[ ] root1 #id:T20261128-1\n"
+                "    [ ] child\n"
+                "        [ ] too deep\n"
+                "[ ] root2 bad id #id:BAD\n",
+                encoding="utf-8",
+            )
+            r_rules = run_cli(
+                [
+                    "lint",
+                    str(f_rules),
+                    "--max-depth",
+                    "1",
+                    "--max-line-length",
+                    "20",
+                    "--max-roots-per-heading",
+                    "1",
+                    "--require-id",
+                    "roots",
+                    "--id-pattern",
+                    r"T\d{8}-\d+",
+                ]
+            )
+            self.assertEqual(r_rules.returncode, 1)
+            out_rules = r_rules.stdout.decode("utf-8")
+            for code in (
+                "max-depth-exceeded",
+                "line-too-long",
+                "too-many-roots-per-heading",
+                "invalid-id-format",
+            ):
+                self.assertIn(code, out_rules)
+
+            # 要望 8: filter --count-by
+            f_cb = Path(td) / "cb.altodo"
+            f_cb.write_text(
+                "[ ] a @Alice #prio:high\n[@] b @Bob #prio:low\n[x] c @Bob #prio:high #done:2026-01-01\n",
+                encoding="utf-8",
+            )
+            r_cb_st = run_cli(["filter", str(f_cb), "--count-by", "state"])
+            self.assertEqual(r_cb_st.returncode, 0)
+            self.assertEqual(
+                r_cb_st.stdout.decode("utf-8"),
+                "open\t1\nprogress\t1\ndone\t1\n",
+            )
+            r_cb_p = run_cli(["filter", str(f_cb), "--count-by", "person"])
+            self.assertEqual(r_cb_p.returncode, 0)
+            self.assertEqual(r_cb_p.stdout.decode("utf-8"), "Bob\t2\nAlice\t1\n")
+            r_cb_t = run_cli(["filter", str(f_cb), "--count-by", "tag:prio"])
+            self.assertEqual(r_cb_t.returncode, 0)
+            self.assertEqual(r_cb_t.stdout.decode("utf-8"), "high\t2\nlow\t1\n")
+            r_cb_conflict = run_cli(
+                ["filter", str(f_cb), "--count-by", "state", "--count"]
+            )
+            self.assertEqual(r_cb_conflict.returncode, 2)
+
+            # N5 & 要望 9: move-done --json（dry-run・正常・エラー・途中失敗 exit 3）
+            f_mv = Path(td) / "mv.altodo"
+            f_mv.write_text("# H\n[x] done 1 #done:2026-01-01\n[ ] open\n", encoding="utf-8")
+            r_json_dry = run_cli(["move-done", str(f_mv), "--dry-run", "--json"])
+            self.assertEqual(r_json_dry.returncode, 0)
+            j_dry = _json.loads(r_json_dry.stdout.decode("utf-8"))
+            self.assertEqual((j_dry["status"], j_dry["dry_run"], j_dry["moved"], j_dry["files_modified"]), ("ok", True, 1, False))
+
+            # 途中失敗（終了コード 3 + JSON partial_failure）を in-process main() で検証
+            real_replace = _os.replace
+            calls = {"n": 0}
+
+            def fail_second(a: str, b: str) -> None:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("disk error")
+                real_replace(a, b)
+
+            buf_out = StringIO()
+            with (
+                _mock.patch("os.replace", side_effect=fail_second),
+                _mock.patch.object(sys, "stdout", buf_out),
+            ):
+                rc_partial = _altodo.main(["move-done", str(f_mv), "--json"])
+            self.assertEqual(rc_partial, 3)
+            j_partial = _json.loads(buf_out.getvalue())
+            self.assertEqual(j_partial["status"], "partial_failure")
+            self.assertEqual(j_partial["exit_code"], 3)
+            self.assertTrue(j_partial["done_written"])
+
+            # --dedup --json で冪等復旧
+            r_json_rec = run_cli(["move-done", str(f_mv), "--dedup", "--json"])
+            self.assertEqual(r_json_rec.returncode, 0)
+            j_rec = _json.loads(r_json_rec.stdout.decode("utf-8"))
+            self.assertEqual((j_rec["status"], j_rec["moved"], j_rec["deduplicated"]), ("ok", 1, 1))
+
+            # エラー時の --json（未存在ファイル = 終了コード 1）
+            r_json_err = run_cli(["move-done", str(f_missing), "--json"])
+            self.assertEqual(r_json_err.returncode, 1)
+            j_err = _json.loads(r_json_err.stdout.decode("utf-8"))
+            self.assertEqual((j_err["status"], j_err["exit_code"], j_err["done_written"]), ("error", 1, False))
+
         # __all__ に列挙された全公開シンボルがモジュールに実在すること
         sys.path.insert(0, str(CLI_PATH.parent))
         import altodo

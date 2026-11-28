@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import json
 import math
 import os
 import re
@@ -44,6 +45,7 @@ __all__ = [
     "CombineMode",
     "ExitCode",
     "LintIssue",
+    "LintRules",
     "SkipStats",
     "INDENT_SIZE",
     "COMMENT_MARKER",
@@ -70,6 +72,7 @@ __all__ = [
     "DslSyntaxError",
     "MovePreconditionError",
     "FileOperationError",
+    "PartialMoveError",
     # Section 3: Parser & Inline Extractors
     "LineKind",
     "HeadingInfo",
@@ -104,6 +107,8 @@ __all__ = [
     "match_document_lines",
     "compute_display_lines",
     "count_matches",
+    "validate_count_by",
+    "count_by_group",
     "format_output_lines",
     # Section 5: Mover & Atomic File I/O
     "MovableEntry",
@@ -121,6 +126,7 @@ __all__ = [
     "execute_move_done",
     # Section 6: Lint & CLI Entrypoint
     "validate_lint_ignore_codes",
+    "validate_lint_rules",
     "lint_document",
     "lint_documents",
     "main",
@@ -173,6 +179,17 @@ class LintIssue:
 
 
 @dataclass(frozen=True, slots=True)
+class LintRules:
+    """lint の任意プロジェクト規約オプション（None は無効）。"""
+
+    max_depth: int | None = None
+    max_line_length: int | None = None
+    max_roots_per_heading: int | None = None
+    require_id: str | None = None
+    id_pattern: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SkipStats:
     """move-done で移動されなかった終了タスクの理由別件数。"""
 
@@ -206,6 +223,7 @@ class ExitCode(IntEnum):
     OK = 0
     RUNTIME_ERROR = 1
     USAGE_ERROR = 2
+    PARTIAL_FAILURE = 3
 
 
 INDENT_SIZE: int = 4
@@ -301,6 +319,7 @@ VALID_FLAG_NAMES: frozenset[str] = frozenset({"star", "priority"})
 LINT_CODES: frozenset[str] = frozenset(
     {
         "done-missing-timestamp",
+        "cancelled-missing-timestamp",
         "open-with-done-tag",
         "duplicate-id",
         "dangling-dep",
@@ -313,6 +332,11 @@ LINT_CODES: frozenset[str] = frozenset(
         "empty-seq-tasks",
         "invalid-date",
         "duplicate-done-tag",
+        "max-depth-exceeded",
+        "line-too-long",
+        "too-many-roots-per-heading",
+        "missing-id",
+        "invalid-id-format",
     }
 )
 
@@ -356,6 +380,24 @@ class FileOperationError(AltodoError):
     """ファイル読み込み・書き込み・デコード失敗（終了コード 1）。"""
 
     exit_code: int = int(ExitCode.RUNTIME_ERROR)
+
+
+class PartialMoveError(FileOperationError):
+    """done ファイル更新成功後に元ファイル更新が失敗した状態（終了コード 3）。"""
+
+    exit_code: int = int(ExitCode.PARTIAL_FAILURE)
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str | None = None,
+        source_path: str | None = None,
+        done_path: str | None = None,
+    ) -> None:
+        super().__init__(message, hint=hint)
+        self.source_path = source_path
+        self.done_path = done_path
 
 
 # ============================================================================
@@ -2262,6 +2304,35 @@ def _compile_atom(atom: str, config: FilterConfig) -> LinePredicate:
     return _compile_arg_pattern(kind, arg, config)
 
 
+def _unquote_single_arg(arg: str) -> str:
+    """単一パターンの先頭〜末尾が完全クォート（"..."）なら引用符とエスケープを解除する。"""
+    if len(arg) < 2 or not (arg.startswith('"') and arg.endswith('"')):
+        return arg
+    buf: list[str] = []
+    i = 1
+    end = len(arg) - 1
+    while i < end:
+        c = arg[i]
+        if c == "\\":
+            if i + 1 >= end:
+                raise DslSyntaxError(
+                    f"末尾に不完全なエスケープがあります: '{arg}'"
+                )
+            nxt = arg[i + 1]
+            if nxt in ('"', "\\"):
+                buf.append(nxt)
+                i += 2
+                continue
+            raise DslSyntaxError(
+                f"サポートされないエスケープ '\\{nxt}' です: '{arg}'"
+            )
+        if c == '"':
+            return arg
+        buf.append(c)
+        i += 1
+    return "".join(buf)
+
+
 def _compile_legacy(
     pattern: str, config: FilterConfig, depth: int
 ) -> LinePredicate:
@@ -2291,7 +2362,7 @@ def _compile_legacy(
 
     if ":" in pattern:
         kind, arg = pattern.split(":", 1)
-        return _compile_arg_pattern(kind, arg, config)
+        return _compile_arg_pattern(kind, _unquote_single_arg(arg), config)
     if pattern in SIMPLE_PATTERNS:
         return _compile_simple_pattern(pattern)
     raise DslSyntaxError(f"未知のパターンです: '{pattern}'")
@@ -2505,6 +2576,79 @@ def count_matches(
     return sum(
         1 for idx in matched_indices if doc.lines[idx].kind == LineKind.TASK
     )
+
+
+_STATE_DISPLAY_ORDER: tuple[tuple[TaskState, str], ...] = (
+    (TaskState.OPEN, "open"),
+    (TaskState.PROGRESS, "progress"),
+    (TaskState.WAITING, "waiting"),
+    (TaskState.DONE, "done"),
+    (TaskState.CANCELLED, "cancelled"),
+)
+
+
+def validate_count_by(spec: str) -> tuple[str, str | None]:
+    """--count-by 引数（state | person | tag:NAME）を検証して (mode, tag_lower) を返す。"""
+    if spec == "state":
+        return ("state", None)
+    if spec == "person":
+        return ("person", None)
+    if spec.startswith("tag:"):
+        clean = spec[4:].lstrip("#")
+        if not clean or not _TAG_KEY_RE.match(clean):
+            raise CliUsageError(
+                f"--count-by に不正なタグ名が指定されました: '{spec}'"
+            )
+        return ("tag", clean.lower())
+    raise CliUsageError(
+        f"--count-by には state、person、または tag:NAME を指定してください: '{spec}'"
+    )
+
+
+def count_by_group(
+    docs: Sequence[ParsedDocument],
+    matched_per_doc: Sequence[list[int]],
+    spec: str,
+) -> list[tuple[str, int]]:
+    """マッチ行を state / person / tag:NAME 別に集計し (key, count) リストを返す。"""
+    mode, tag_lower = validate_count_by(spec)
+    if mode == "state":
+        counts: dict[TaskState, int] = {}
+        for doc, matched in zip(docs, matched_per_doc):
+            for idx in matched:
+                info = doc.lines[idx]
+                if info.state is not None:
+                    counts[info.state] = counts.get(info.state, 0) + 1
+        return [
+            (label, counts[st])
+            for st, label in _STATE_DISPLAY_ORDER
+            if st in counts
+        ]
+
+    if mode == "person":
+        p_counts: dict[str, int] = {}
+        p_display: dict[str, str] = {}
+        for doc, matched in zip(docs, matched_per_doc):
+            for idx in matched:
+                for person in doc.line_persons(idx):
+                    key = person.lower()
+                    if key not in p_display:
+                        p_display[key] = person
+                    p_counts[key] = p_counts.get(key, 0) + 1
+        return sorted(
+            ((p_display[k], cnt) for k, cnt in p_counts.items()),
+            key=lambda item: (-item[1], item[0].lower()),
+        )
+
+    # mode == "tag"
+    t_counts: dict[str, int] = {}
+    for doc, matched in zip(docs, matched_per_doc):
+        for idx in matched:
+            for tname, tval in doc.line_tags(idx):
+                if tname.lower() == tag_lower:
+                    key = tval if tval is not None else "(none)"
+                    t_counts[key] = t_counts.get(key, 0) + 1
+    return sorted(t_counts.items(), key=lambda item: (-item[1], item[0]))
 
 
 def format_output_lines(
@@ -3501,16 +3645,18 @@ def execute_move_done(
         atomic_write_bytes(plan.real_done_path, done_bytes)
         done_written = True
 
-    # ステップ 4: 元ファイル更新（失敗時は done 更新済み・元未更新を明示通知）
+    # ステップ 4: 元ファイル更新（失敗時は done 更新済み・元未更新を終了コード 3 で明示通知）
     try:
         atomic_write_bytes(plan.real_source_path, source_bytes)
     except FileOperationError as exc:
         if done_written:
-            raise FileOperationError(
+            raise PartialMoveError(
                 f"{plan.source_path}: done ファイル ({plan.done_path}) は更新済みですが、"
                 f"元ファイルの更新に失敗しました ({exc.message})",
                 hint="タスク消失防止のため done ファイルは保持されています。"
                 "--dedup を付けて再実行すると重複追記を回避して元ファイルから削除できます。",
+                source_path=plan.source_path,
+                done_path=plan.done_path,
             ) from exc
         raise FileOperationError(
             f"{plan.source_path}: 元ファイルの更新に失敗しました ({exc.message})"
@@ -3556,23 +3702,92 @@ def validate_lint_ignore_codes(raw_codes: Sequence[str]) -> frozenset[str]:
     return frozenset(result)
 
 
-def _has_path_in_graph(
-    graph: dict[str, set[str]], start: str, target: str
-) -> bool:
-    """有向グラフ graph 上で start から target へ到達可能か非再帰 DFS で判定する。"""
-    if start == target:
-        return True
-    visited: set[str] = {start}
-    stack: list[str] = [start]
-    while stack:
-        node = stack.pop()
-        for nxt in graph.get(node, ()):
-            if nxt == target:
-                return True
-            if nxt not in visited:
-                visited.add(nxt)
-                stack.append(nxt)
-    return False
+def validate_lint_rules(rules: LintRules) -> re.Pattern[str] | None:
+    """LintRules の閾値・列挙値・ID 正規表現を検証し、コンパイル済み ID 正規表現を返す。"""
+    if rules.max_depth is not None:
+        if not is_strict_int(rules.max_depth) or rules.max_depth < 0:
+            raise CliUsageError(
+                f"--max-depth は 0 以上の整数で指定してください: {rules.max_depth!r}"
+            )
+    if rules.max_line_length is not None:
+        if not is_strict_int(rules.max_line_length) or rules.max_line_length < 1:
+            raise CliUsageError(
+                f"--max-line-length は 1 以上の整数で指定してください: {rules.max_line_length!r}"
+            )
+    if rules.max_roots_per_heading is not None:
+        if (
+            not is_strict_int(rules.max_roots_per_heading)
+            or rules.max_roots_per_heading < 1
+        ):
+            raise CliUsageError(
+                "--max-roots-per-heading は 1 以上の整数で指定してください: "
+                f"{rules.max_roots_per_heading!r}"
+            )
+    if rules.require_id is not None and rules.require_id not in ("roots", "all"):
+        raise CliUsageError(
+            f"--require-id には roots または all を指定してください: '{rules.require_id}'"
+        )
+    if rules.id_pattern is not None:
+        if not rules.id_pattern:
+            raise CliUsageError("--id-pattern に空の正規表現は指定できません。")
+        try:
+            return re.compile(rules.id_pattern)
+        except re.error as exc:
+            raise CliUsageError(
+                f"--id-pattern の正規表現が不正です: '{rules.id_pattern}' ({exc})"
+            ) from exc
+    return None
+
+
+def _find_scc_map(graph: dict[str, set[str]]) -> dict[str, int]:
+    """有向グラフの強連結成分（SCC）番号を反復版 Tarjan 法で O(V + E) 計算する。"""
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    tarjan_stack: list[str] = []
+    comp_id: dict[str, int] = {}
+    comp_counter = 0
+
+    for root in graph:
+        if root in indices:
+            continue
+        call_stack: list[tuple[str, list[str], int]] = [
+            (root, list(graph.get(root, ())), 0)
+        ]
+        indices[root] = lowlink[root] = index_counter
+        index_counter += 1
+        tarjan_stack.append(root)
+        on_stack.add(root)
+
+        while call_stack:
+            v, neighbors, pos = call_stack[-1]
+            if pos < len(neighbors):
+                call_stack[-1] = (v, neighbors, pos + 1)
+                w = neighbors[pos]
+                if w not in indices:
+                    indices[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, list(graph.get(w, ())), 0))
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            else:
+                call_stack.pop()
+                if lowlink[v] == indices[v]:
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.remove(w)
+                        comp_id[w] = comp_counter
+                        if w == v:
+                            break
+                    comp_counter += 1
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
+
+    return comp_id
 
 
 def _collect_doc_id_and_dep_info(
@@ -3600,8 +3815,13 @@ def _collect_doc_id_and_dep_info(
     return id_defs, dep_refs
 
 
-def _lint_local_checks(doc: ParsedDocument) -> list[LintIssue]:
-    """単一文書内で完結する構文・日付・フラグ検査を実行する。"""
+def _lint_local_checks(
+    doc: ParsedDocument,
+    *,
+    rules: LintRules | None = None,
+    id_regex: re.Pattern[str] | None = None,
+) -> list[LintIssue]:
+    """単一文書内で完結する構文・日付・フラグ・規約検査を実行する。"""
     issues: list[LintIssue] = []
 
     if doc.unclosed_top_fence_idx is not None:
@@ -3627,9 +3847,23 @@ def _lint_local_checks(doc: ParsedDocument) -> list[LintIssue]:
         if info.kind == LineKind.TASK and info.parent_task_idx is not None
     }
     start_re, due_re, date_order = _get_date_extract_regexes(doc.date_format)
+    roots_per_heading: dict[int | None, int] = {}
+    first_headless_overflow_ln: int | None = None
 
     for info in doc.lines:
         ln = info.line_idx + 1
+        if (
+            rules is not None
+            and rules.max_line_length is not None
+            and len(info.raw) > rules.max_line_length
+        ):
+            issues.append(
+                LintIssue(
+                    line_no=ln,
+                    code="line-too-long",
+                    message=f"行長 {len(info.raw)} 文字が上限 {rules.max_line_length} を超えています。",
+                )
+            )
         if info.kind in (LineKind.TASK, LineKind.COMMENT):
             if info.indent % INDENT_SIZE != 0:
                 issues.append(
@@ -3672,12 +3906,23 @@ def _lint_local_checks(doc: ParsedDocument) -> list[LintIssue]:
             tags = doc.line_tags(info.line_idx)
             done_tag_count = 0
             has_seq_tasks = False
+            has_valid_id = False
             for name, val in tags:
                 nl = name.lower()
                 if nl == "done" and val is not None:
                     done_tag_count += 1
                 elif nl == "seq-tasks" and val is None:
                     has_seq_tasks = True
+                elif nl == "id" and val:
+                    has_valid_id = True
+                    if id_regex is not None and id_regex.fullmatch(val) is None:
+                        issues.append(
+                            LintIssue(
+                                line_no=ln,
+                                code="invalid-id-format",
+                                message=f"#id:{val} が指定パターンに一致しません。",
+                            )
+                        )
                 elif nl in ("group-due", "group-start") and val is not None:
                     if parse_date_with_format(val, doc.date_format) is None:
                         issues.append(
@@ -3698,6 +3943,41 @@ def _lint_local_checks(doc: ParsedDocument) -> list[LintIssue]:
                 )
 
             if info.kind == LineKind.TASK:
+                if rules is not None:
+                    if rules.max_depth is not None:
+                        depth = info.indent // INDENT_SIZE
+                        if depth > rules.max_depth:
+                            issues.append(
+                                LintIssue(
+                                    line_no=ln,
+                                    code="max-depth-exceeded",
+                                    message=f"ネスト深さ {depth} が上限 {rules.max_depth} を超えています。",
+                                )
+                            )
+                    if rules.require_id is not None and not has_valid_id:
+                        if rules.require_id == "all" or info.indent == 0:
+                            issues.append(
+                                LintIssue(
+                                    line_no=ln,
+                                    code="missing-id",
+                                    message="必須の #id タグが付いていません。",
+                                )
+                            )
+                    if rules.max_roots_per_heading is not None and info.indent == 0:
+                        h_key: int | None = (
+                            info.enclosing_headings[-1]
+                            if info.enclosing_headings
+                            else None
+                        )
+                        new_cnt = roots_per_heading.get(h_key, 0) + 1
+                        roots_per_heading[h_key] = new_cnt
+                        if (
+                            h_key is None
+                            and new_cnt > rules.max_roots_per_heading
+                            and first_headless_overflow_ln is None
+                        ):
+                            first_headless_overflow_ln = ln
+
                 if has_seq_tasks and info.line_idx not in parents_with_child:
                     issues.append(
                         LintIssue(
@@ -3707,13 +3987,22 @@ def _lint_local_checks(doc: ParsedDocument) -> list[LintIssue]:
                         )
                     )
                 done_val = extract_done_tag_value(tags)
-                if info.state in FINISHED_STATES:
+                if info.state == TaskState.DONE:
                     if done_val is None or doc.line_done_date(info.line_idx) is None:
                         issues.append(
                             LintIssue(
                                 line_no=ln,
                                 code="done-missing-timestamp",
-                                message="終了タスクに有効な #done タイムスタンプがありません。",
+                                message="完了タスクに有効な #done タイムスタンプがありません。",
+                            )
+                        )
+                elif info.state == TaskState.CANCELLED:
+                    if done_val is None or doc.line_done_date(info.line_idx) is None:
+                        issues.append(
+                            LintIssue(
+                                line_no=ln,
+                                code="cancelled-missing-timestamp",
+                                message="廃止タスクに有効な #done タイムスタンプがありません。",
                             )
                         )
                 elif done_val is not None:
@@ -3752,6 +4041,24 @@ def _lint_local_checks(doc: ParsedDocument) -> list[LintIssue]:
                     )
                 )
 
+    if rules is not None and rules.max_roots_per_heading is not None:
+        limit = rules.max_roots_per_heading
+        for h_key, cnt in roots_per_heading.items():
+            if cnt > limit:
+                report_ln = (
+                    doc.headings[h_key].line_idx + 1
+                    if h_key is not None
+                    else first_headless_overflow_ln
+                )
+                assert report_ln is not None
+                issues.append(
+                    LintIssue(
+                        line_no=report_ln,
+                        code="too-many-roots-per-heading",
+                        message=f"見出し配下のルートタスク数 {cnt} が上限 {limit} を超えています。",
+                    )
+                )
+
     return issues
 
 
@@ -3760,9 +4067,11 @@ def lint_documents(
     *,
     ref_docs: Sequence[tuple[str, ParsedDocument]] = (),
     ignore_codes: Collection[str] = (),
+    rules: LintRules | None = None,
 ) -> list[tuple[str, LintIssue]]:
     """複数文書を 1 つの共有 ID 名前空間として検査する（ref_docs は参照解決専用）。"""
     ignored = frozenset(ignore_codes)
+    id_regex = validate_lint_rules(rules) if rules is not None else None
     # 共有 ID テーブルと依存グラフを構築（検査対象 → 参照専用の順で先行定義を記録）
     seen_target_ids: dict[str, tuple[str, int]] = {}
     ref_ids: dict[str, tuple[str, int]] = {}
@@ -3782,7 +4091,7 @@ def lint_documents(
     per_doc_issues: list[tuple[str, list[LintIssue]]] = []
 
     for label, doc in docs:
-        local_issues = _lint_local_checks(doc)
+        local_issues = _lint_local_checks(doc, rules=rules, id_regex=id_regex)
         id_defs, dep_refs = _collect_doc_id_and_dep_info(doc)
         for ln, val in id_defs:
             if val in seen_target_ids:
@@ -3812,6 +4121,7 @@ def lint_documents(
         per_doc_issues.append((label, local_issues))
 
     all_ids: set[str] = set(seen_target_ids) | set(ref_ids)
+    scc_map = _find_scc_map(dep_graph)
     results: list[tuple[str, LintIssue]] = []
 
     for (label, _doc, _id_defs, dep_refs), (_lbl, issues) in zip(
@@ -3828,7 +4138,7 @@ def lint_documents(
                 )
             else:
                 for src_id in row_ids:
-                    if _has_path_in_graph(dep_graph, dep_id, src_id):
+                    if scc_map[dep_id] == scc_map[src_id]:
                         issues.append(
                             LintIssue(
                                 line_no=dep_ln,
@@ -3847,13 +4157,16 @@ def lint_documents(
 
 
 def lint_document(
-    doc: ParsedDocument, *, ignore_codes: Collection[str] = ()
+    doc: ParsedDocument,
+    *,
+    ignore_codes: Collection[str] = (),
+    rules: LintRules | None = None,
 ) -> list[LintIssue]:
-    """単一 ParsedDocument の構文・整合性の問題（13 種）を検出する。"""
+    """単一 ParsedDocument の構文・整合性の問題を検出する。"""
     return [
         issue
         for _label, issue in lint_documents(
-            [("<doc>", doc)], ignore_codes=ignore_codes
+            [("<doc>", doc)], ignore_codes=ignore_codes, rules=rules
         )
     ]
 
@@ -3981,6 +4294,12 @@ def _build_parser() -> _StrictArgumentParser:
         dest="verbose",
         action="store_true",
         help="移動結果の要約・スキップ理由（--dry-run 併用時は対象内容）を標準出力へ表示する",
+    )
+    p_move.add_argument(
+        "--json",
+        dest="json",
+        action="store_true",
+        help="移動結果またはエラー情報を JSON 形式で標準出力へ出力する",
     )
 
     # filter サブコマンド
@@ -4143,6 +4462,13 @@ def _build_parser() -> _StrictArgumentParser:
         help="マッチ件数のみを標準出力へ 1 行で出力する",
     )
     p_filter.add_argument(
+        "--count-by",
+        dest="count_by",
+        default=None,
+        metavar="SPEC",
+        help="状態・担当者・タグ値別に件数を集計出力する（state | person | tag:NAME）",
+    )
+    p_filter.add_argument(
         "--count-include-others",
         dest="count_include_others",
         action="store_true",
@@ -4207,6 +4533,41 @@ def _build_parser() -> _StrictArgumentParser:
         metavar="CODE",
         help="無視する検査コード（複数指定・カンマ区切り可）",
     )
+    p_lint.add_argument(
+        "--max-depth",
+        dest="max_depth",
+        default=None,
+        metavar="N",
+        help="許容する最大ネスト深さ（ルート=0。超過を max-depth-exceeded で報告）",
+    )
+    p_lint.add_argument(
+        "--max-line-length",
+        dest="max_line_length",
+        default=None,
+        metavar="N",
+        help="許容する最大行文字数（超過を line-too-long で報告）",
+    )
+    p_lint.add_argument(
+        "--max-roots-per-heading",
+        dest="max_roots_per_heading",
+        default=None,
+        metavar="N",
+        help="1 見出し配下の最大ルートタスク数（超過を too-many-roots-per-heading で報告）",
+    )
+    p_lint.add_argument(
+        "--require-id",
+        dest="require_id",
+        choices=["roots", "all"],
+        default=None,
+        help="タスク行への #id 必須範囲（roots または all。欠如を missing-id で報告）",
+    )
+    p_lint.add_argument(
+        "--id-pattern",
+        dest="id_pattern",
+        default=None,
+        metavar="REGEX",
+        help="#id 値が完全一致すべき正規表現（不一致を invalid-id-format で報告）",
+    )
 
     return parser
 
@@ -4244,6 +4605,26 @@ def _run_move_done(args: argparse.Namespace) -> int:
         dedup=args.dedup,
     )
     moved_count = execute_move_done(plan, dry_run=args.dry_run)
+
+    if args.json:
+        payload = {
+            "status": "ok",
+            "dry_run": bool(args.dry_run),
+            "source_file": plan.source_path,
+            "done_file": plan.done_path,
+            "unit": args.unit,
+            "moved": moved_count,
+            "deduplicated": plan.deduplicated_count,
+            "skipped": {
+                "total": plan.skip_stats.total,
+                "missing_done": plan.skip_stats.missing_done,
+                "too_recent": plan.skip_stats.too_recent,
+                "open_children": plan.skip_stats.open_children,
+            },
+            "files_modified": (not args.dry_run) and moved_count > 0,
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        return int(ExitCode.OK)
 
     if args.dry_run:
         dedup_note = (
@@ -4329,8 +4710,26 @@ def _build_filter_predicates(
         predicates.append(
             compile_single_pattern("tag", args.print_tag.lstrip("#"), config)
         )
+    elif not predicates and args.count_by:
+        cb_mode, cb_tag = validate_count_by(args.count_by)
+        if cb_mode == "state":
+            predicates.append(compile_dsl("task", config))
+        elif cb_mode == "person":
+            predicates.append(compile_dsl("task or comment", config))
+        elif cb_tag is not None:
+            predicates.append(compile_single_pattern("tag", cb_tag, config))
 
     return predicates
+
+
+def _validate_readable_file(path: str) -> None:
+    """ファイルパス（'-' 以外）の実在・通常ファイル・読み取り可否を事前検証する。"""
+    if not os.path.exists(path):
+        raise FileOperationError(f"{path}: ファイルが存在しません。")
+    if os.path.isdir(path):
+        raise FileOperationError(f"{path}: ディレクトリは指定できません。")
+    if not os.access(path, os.R_OK):
+        raise FileOperationError(f"{path}: 読み込み権限がありません。")
 
 
 def _load_input_document(path: str, date_format: str) -> ParsedDocument:
@@ -4362,6 +4761,13 @@ def _run_filter(args: argparse.Namespace) -> int:
         case_sensitive=args.case_sensitive,
     )
 
+    if args.count_by is not None:
+        validate_count_by(args.count_by)
+        if args.count or args.quiet or args.print_tag is not None:
+            raise CliUsageError(
+                "--count-by は --count・--quiet・--print-tag と同時指定できません。"
+            )
+
     if args.print_tag is not None:
         clean_ptag = args.print_tag.lstrip("#")
         if not clean_ptag or not _TAG_KEY_RE.match(clean_ptag):
@@ -4380,9 +4786,16 @@ def _run_filter(args: argparse.Namespace) -> int:
     )
 
     input_paths = args.files if args.files else ["-"]
+    # N8: -q の早期終了でも未存在ファイル等のエラーを順序非依存で検知する
+    for path in input_paths:
+        if path != "-":
+            _validate_readable_file(path)
+
     multi_file = len(input_paths) > 1
     total_count = 0
     any_matched = False
+    cb_docs: list[ParsedDocument] = []
+    cb_matched: list[list[int]] = []
 
     for path in input_paths:
         doc = _load_input_document(path, args.date_format)
@@ -4393,6 +4806,11 @@ def _run_filter(args: argparse.Namespace) -> int:
         if args.quiet:
             if any_matched:
                 return int(ExitCode.OK)
+            continue
+
+        if args.count_by is not None:
+            cb_docs.append(doc)
+            cb_matched.append(matched)
             continue
 
         if args.count:
@@ -4432,6 +4850,10 @@ def _run_filter(args: argparse.Namespace) -> int:
 
     if args.quiet:
         return int(ExitCode.OK if any_matched else ExitCode.RUNTIME_ERROR)
+    if args.count_by is not None:
+        for key, cnt in count_by_group(cb_docs, cb_matched, args.count_by):
+            sys.stdout.write(f"{key}\t{cnt}\n")
+        return int(ExitCode.OK)
     if args.count:
         sys.stdout.write(f"{total_count}\n")
     return int(ExitCode.OK)
@@ -4441,6 +4863,26 @@ def _run_lint(args: argparse.Namespace) -> int:
     """lint サブコマンドを実行する（問題 0 件=終了コード 0、1 件以上=終了コード 1）。"""
     validate_date_format(args.date_format)
     ignored = validate_lint_ignore_codes(args.ignore_codes)
+    rules = LintRules(
+        max_depth=(
+            _parse_non_neg_int_arg(args.max_depth)
+            if args.max_depth is not None
+            else None
+        ),
+        max_line_length=(
+            _parse_non_neg_int_arg(args.max_line_length)
+            if args.max_line_length is not None
+            else None
+        ),
+        max_roots_per_heading=(
+            _parse_non_neg_int_arg(args.max_roots_per_heading)
+            if args.max_roots_per_heading is not None
+            else None
+        ),
+        require_id=args.require_id,
+        id_pattern=args.id_pattern,
+    )
+    validate_lint_rules(rules)
     input_paths = args.files if args.files else ["-"]
     docs: list[tuple[str, ParsedDocument]] = []
     for path in input_paths:
@@ -4450,7 +4892,9 @@ def _run_lint(args: argparse.Namespace) -> int:
     for ref_path in args.ref_files:
         ref_label = "<stdin>" if ref_path == "-" else ref_path
         ref_docs.append((ref_label, _load_input_document(ref_path, args.date_format)))
-    results = lint_documents(docs, ref_docs=ref_docs, ignore_codes=ignored)
+    results = lint_documents(
+        docs, ref_docs=ref_docs, ignore_codes=ignored, rules=rules
+    )
     for label, issue in results:
         sys.stdout.write(
             f"{label}:{issue.line_no}: {issue.code}: {issue.message}\n"
@@ -4460,9 +4904,11 @@ def _run_lint(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI メインエントリポイント。終了コードを返す。"""
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
     parser = _build_parser()
+    args: argparse.Namespace | None = None
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(raw_argv)
         if args.subcommand is None:
             raise CliUsageError(
                 "サブコマンドを指定してください（move-done、filter、または lint）。"
@@ -4475,9 +4921,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_lint(args)
         raise CliUsageError(f"未知のサブコマンドです: '{args.subcommand}'")
     except AltodoError as exc:
-        sys.stderr.write(f"error: {exc.message}\n")
-        if exc.hint:
-            sys.stderr.write(f"hint: {exc.hint}\n")
+        want_json = (
+            args is not None
+            and args.subcommand == "move-done"
+            and bool(getattr(args, "json", False))
+        ) or ("move-done" in raw_argv and "--json" in raw_argv)
+        if want_json:
+            err_payload: dict[str, object] = {
+                "status": (
+                    "partial_failure"
+                    if isinstance(exc, PartialMoveError)
+                    else "error"
+                ),
+                "exit_code": int(exc.exit_code),
+                "error": exc.message,
+                "hint": exc.hint,
+                "done_written": isinstance(exc, PartialMoveError),
+            }
+            if isinstance(exc, PartialMoveError):
+                err_payload["source_file"] = exc.source_path
+                err_payload["done_file"] = exc.done_path
+            sys.stdout.write(json.dumps(err_payload, ensure_ascii=False) + "\n")
+        else:
+            sys.stderr.write(f"error: {exc.message}\n")
+            if exc.hint:
+                sys.stderr.write(f"hint: {exc.hint}\n")
         return int(exc.exit_code)
     except BrokenPipeError:
         try:

@@ -16,8 +16,9 @@ from altodo import (
     CliUsageError,
     FileOperationError,
     LineKind,
+    LintRules,
     TaskState,
-    _has_path_in_graph,
+    _find_scc_map,
     decode_altodo_bytes,
     extract_dates,
     extract_done_tag_value,
@@ -34,6 +35,7 @@ from altodo import (
     split_altodo_text,
     validate_date_format,
     validate_lint_ignore_codes,
+    validate_lint_rules,
 )
 
 
@@ -528,31 +530,40 @@ class TestParseDocument(unittest.TestCase):
             "[X] upper",  # 4: front matter 直後（line_idx == front_matter_lines）境界検証
             "[x] missing done #id:d1",  # 5
             "[x] bad done #done:not-a-date",  # 6
-            "[ ] open with done #done:2026-01-01 #id:d1 #dep:missing",  # 7
-            "  [ ] bad indent",  # 8
-            "\t[ ] tab task",  # 9
-            "[ ]nospace",  # 10
-            "[x] with comment fence #done:2026-01-01",  # 11
-            "    ```",  # 12
-            "    unclosed comment fence",  # 13
-            "",  # 14
-            "[ ] empty id #id: and empty quote #id:\"\" and `#id:`",  # 15
-            "[ ] empty seq #seq-tasks",  # 16
-            "    /// comment child does not satisfy seq-tasks",  # 17
-            "[ ] bad dates 2026-02-30 -> 2026-02-31 #group-due:2026-13-45 #group-start:2026-02-30",  # 18
-            "[x] dup done #done:2026-11-28T10:00:00+09:00 #done:2026-11-01",  # 19
-            "[ ] cyc1 #id:c1 #dep:c2",  # 20
-            "[ ] cyc2 #id:c2 #dep:c1",  # 21
-            "[ ] self cyc #id:s1 #dep:s1",  # 22
-            "[ ] branch to cyc #id:br1 #dep:c1",  # 23 (循環外の枝: circular-dep にしない)
-            "```",  # 24
-            "unclosed top fence",  # 25
+            "[~] cancelled no done",  # 7 (N7: cancelled-missing-timestamp)
+            "[~] cancelled bad done #done:bad",  # 8 (N7: 不正 #done 日付も検出)
+            "[ ] open with done #done:2026-01-01 #id:d1 #dep:missing",  # 9
+            "  [ ] bad indent",  # 10
+            "\t[ ] tab task",  # 11
+            "[ ]nospace",  # 12
+            "[x] with comment fence #done:2026-01-01",  # 13
+            "    ```",  # 14
+            "    unclosed comment fence",  # 15
+            "",  # 16
+            "[ ] empty id #id: and empty quote #id:\"\" and `#id:`",  # 17
+            "[ ] empty seq #seq-tasks",  # 18
+            "    /// comment child does not satisfy seq-tasks",  # 19
+            "[ ] bad dates 2026-02-30 -> 2026-02-31 #group-due:2026-13-45 #group-start:2026-02-30",  # 20
+            "[x] dup done #done:2026-11-28T10:00:00+09:00 #done:2026-11-01",  # 21
+            "[ ] cyc1 #id:c1 #dep:c2",  # 22
+            "[ ] cyc2 #id:c2 #dep:c1",  # 23
+            "[ ] self cyc #id:s1 #dep:s1",  # 24
+            "[ ] branch to cyc #id:br1 #dep:c1",  # 25 (循環外の枝: circular-dep にしない)
+            "```",  # 26
+            "unclosed top fence",  # 27
         ]
         doc = parse_document(lines)
         issues = lint_document(doc)
         codes = {issue.code for issue in issues}
-        self.assertEqual(codes, LINT_CODES)
-        # front matter 内の [X] は検出しない、直後行 (4 行目) の [X] および不正 #done 日付行 (6 行目) は検出する
+        default_codes = LINT_CODES - {
+            "max-depth-exceeded",
+            "line-too-long",
+            "too-many-roots-per-heading",
+            "missing-id",
+            "invalid-id-format",
+        }
+        self.assertEqual(codes, default_codes)
+        # front matter 内の [X] は検出しない、直後行 (4 行目) の [X] および不正 #done 日付行 (6, 8 行目) は検出する
         self.assertTrue(all(issue.line_no > 3 for issue in issues))
         done_missing_lines = {
             issue.line_no
@@ -560,27 +571,34 @@ class TestParseDocument(unittest.TestCase):
             if issue.code == "done-missing-timestamp"
         }
         self.assertEqual(done_missing_lines, {5, 6})
+        cancelled_missing_lines = {
+            issue.line_no
+            for issue in issues
+            if issue.code == "cancelled-missing-timestamp"
+        }
+        self.assertEqual(cancelled_missing_lines, {7, 8})
         invalid_syntax_lines = {
             issue.line_no
             for issue in issues
             if issue.code == "invalid-task-syntax"
         }
-        self.assertEqual(invalid_syntax_lines, {4, 9, 10})
+        self.assertEqual(invalid_syntax_lines, {4, 11, 12})
         circular_lines = {
             issue.line_no
             for issue in issues
             if issue.code == "circular-dep"
         }
-        self.assertEqual(circular_lines, {20, 21, 22})
-        # 行 18 に 4 件（開始日・期日・#group-due・#group-start）の invalid-date
+        self.assertEqual(circular_lines, {22, 23, 24})
+        # 行 20 に 4 件（開始日・期日・#group-due・#group-start）の invalid-date
         invalid_date_issues = [i for i in issues if i.code == "invalid-date"]
         self.assertEqual(len(invalid_date_issues), 4)
-        self.assertTrue(all(i.line_no == 18 for i in invalid_date_issues))
+        self.assertTrue(all(i.line_no == 20 for i in invalid_date_issues))
 
         clean_doc = parse_document(
             [
                 "[ ] ok #id:t1 #seq-tasks #group-start:2026-01-01 #group-due:2026-01-31 2026-01-01 -> 2026-01-31",
                 "    [x] done child #done:2026-01-01 #dep:t1",
+                "    [~] cancelled child #done:2026-01-01",
                 "[ ] plain tag #work and valued #seq-tasks:v1",
                 "/// comment with `#id:` in inline code and #dep:t1",
             ]
@@ -598,11 +616,29 @@ class TestParseDocument(unittest.TestCase):
         with self.assertRaises(CliUsageError):
             validate_lint_ignore_codes(["dangling-dep,"])
 
-        # _has_path_in_graph の直接・間接・自己参照・非到達・循環非無限ループ
-        g = {"a": {"b"}, "b": {"c"}, "c": {"a"}, "x": {"a"}}
-        self.assertTrue(_has_path_in_graph(g, "a", "a"))
-        self.assertTrue(_has_path_in_graph(g, "a", "c"))
-        self.assertFalse(_has_path_in_graph(g, "a", "x"))
+        # N6: _find_scc_map（反復版 Tarjan SCC）の正確性と O(V+E) 線形性能
+        g = {
+            "a": {"b"},
+            "b": {"c", "d"},
+            "c": {"a"},
+            "d": {"e"},
+            "x": {"a"},
+            "s": {"s"},
+        }
+        scc = _find_scc_map(g)
+        self.assertEqual(scc["a"], scc["b"])
+        self.assertEqual(scc["b"], scc["c"])
+        self.assertNotEqual(scc["a"], scc["d"])
+        self.assertNotEqual(scc["d"], scc["e"])
+        self.assertNotEqual(scc["x"], scc["a"])
+        self.assertEqual(scc["s"], scc["s"])
+        # 5000 件の鎖でも線形時間で瞬時に完了（旧 O(V^2) では 1 秒超）
+        chain_n = 5000
+        chain_g = {f"I{i}": {f"I{i + 1}"} for i in range(chain_n)}
+        t0 = time.perf_counter()
+        chain_scc = _find_scc_map(chain_g)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertNotEqual(chain_scc["I0"], chain_scc[f"I{chain_n}"])
 
         # N1: 複数ファイル共有 ID 名前空間（#dep 解決・ファイル間重複・ファイル間循環）
         doc_todo = parse_document(
@@ -663,6 +699,66 @@ class TestParseDocument(unittest.TestCase):
             ignore_codes={"dangling-dep", "duplicate-id"},
         )
         self.assertEqual([(i.line_no, i.code) for _, i in filtered], [(3, "circular-dep")])
+
+    def test_lint_project_rules_and_validation(self) -> None:
+        # validate_lint_rules の境界と不正値検証
+        self.assertIsNone(validate_lint_rules(LintRules(max_depth=0, max_line_length=1, max_roots_per_heading=1, require_id="roots")))
+        self.assertIsNotNone(validate_lint_rules(LintRules(require_id="all", id_pattern=r"T\d{8}-\d+")))
+        for bad_rules in (
+            LintRules(max_depth=-1),
+            LintRules(max_depth=True),  # type: ignore[arg-type]
+            LintRules(max_line_length=0),
+            LintRules(max_line_length=False),  # type: ignore[arg-type]
+            LintRules(max_roots_per_heading=0),
+            LintRules(max_roots_per_heading=True),  # type: ignore[arg-type]
+            LintRules(require_id="invalid"),
+            LintRules(id_pattern=""),
+            LintRules(id_pattern="[unclosed"),
+        ):
+            with self.assertRaises(CliUsageError, msg=str(bad_rules)):
+                validate_lint_rules(bad_rules)
+
+        # 全 5 規約オプションの境界テスト（超過=検出、ちょうど上限=OK）
+        doc = parse_document(
+            [
+                "[ ] headless 1 #id:T20261128-1",  # 1
+                "[ ] headless 2 #id:BAD",  # 2: headless 2件目超過 + id_pattern 不一致
+                "# Section",  # 3
+                "[ ] root 1 #id:T20261128-2",  # 4 (len=26)
+                "    [ ] depth 1",  # 5: depth=1 == max_depth(1) -> OK; require_id=roots -> OK
+                "        [ ] depth 2 too deep",  # 6: depth=2 > 1 -> max-depth-exceeded
+                "[ ] root 2 missing id and very long line exceeding thirty chars",  # 7: missing-id + line-too-long + heading root 2件目超過
+                "# Exact Limit Section",  # 8: 配下ルートちょうど 1 件（== limit）-> OK
+                "[ ] exact 35 chars! #id:T20261128-9",  # 9: len == 35 (== max_line_length) -> OK
+            ]
+        )
+        self.assertEqual(len(doc.lines[8].raw), 35)
+        rules_roots = LintRules(
+            max_depth=1,
+            max_line_length=35,
+            max_roots_per_heading=1,
+            require_id="roots",
+            id_pattern=r"T\d{8}-\d+",
+        )
+        issues = lint_document(doc, rules=rules_roots)
+        by_code = {(i.line_no, i.code) for i in issues}
+        self.assertEqual(
+            by_code,
+            {
+                (2, "invalid-id-format"),
+                (2, "too-many-roots-per-heading"),
+                (3, "too-many-roots-per-heading"),
+                (6, "max-depth-exceeded"),
+                (7, "line-too-long"),
+                (7, "missing-id"),
+            },
+        )
+        # require_id="all" では子タスク (5, 6 行目) にも missing-id が報告される
+        all_id_issues = lint_document(doc, rules=LintRules(require_id="all"))
+        self.assertEqual(
+            {i.line_no for i in all_id_issues if i.code == "missing-id"},
+            {5, 6, 7},
+        )
 
 
 if __name__ == "__main__":
