@@ -125,6 +125,7 @@ This file follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 
 ### Fixed
 
+- Fixed `markdown-mode` wiki links (e.g., `[[.claude/memo/.../memo.md]]`) inside `altodo-mode` buffers automatically appending `.altodo` to the target filename. All wiki links in `altodo-mode` now open the exact written path and preserve the auto-detected major mode of the target file (plain `markdown-mode` buffers remain unaffected)
 - With more than 1000 candidates starting with `#` on lines that are not task lines and so on, the tags and persons after them were not colored (the limit on the number of repetitions of `altodo--tag-matcher`, `altodo--tag-with-value-matcher` and `altodo--person-tag-matcher` was removed)
 - The result of a partial fontification (scrolling, editing) could differ from that of the whole buffer, and the colors of fenced code blocks were not restored. The fontified region is now returned to jit-lock, and the colors are restored in that region. For 2500 random documents, the share of partial fontifications that equal the whole fontification went from 44% to 91%
 - In a buffer without fence marks (```, `~~~`) and YAML borders (`---`), the fenced block test took about 20% of the fontification time. The query to markdown-mode is now skipped

@@ -560,6 +560,16 @@ The specifications of sidebar entries, DSL patterns, dynamic filters, the calend
 - Count: `%n` in `:title` shows the number of matches. `:count-format` specifies whether the count is calculated
 
 
+### 5.9 Wiki Link Resolution
+
+Inside `altodo-mode` buffers, `markdown-mode` wiki links (`[[...]]`) open the exact written path without appending the current buffer's `.altodo` extension. This prevents `markdown-convert-wiki-link-to-filename` from turning links such as `[[.claude/memo/.../memo.md]]` into `...memo.md.altodo`.
+
+- Scope: `altodo--setup-wiki-link-support` installs buffer-scoped `:around` advice guarded by `(derived-mode-p 'altodo-mode)` on `markdown-convert-wiki-link-to-filename` and `markdown-follow-wiki-link`. Plain `markdown-mode` buffers are unaffected
+- Path resolution (`altodo--resolve-wiki-link-path`): keeps the link path verbatim without appending `.altodo` or replacing spaces, regardless of whether an extension is present. When a relative path does not exist in the current directory, it consults `sub-directories`, `parent-directories`, and `project` search settings in the same order as `markdown-mode`, falling back to the written path. Caller `match-data` is preserved
+- Target major mode (`altodo--follow-wiki-link`): keeps the major mode chosen by `find-file` (or `find-file-other-window` when opening in another window) instead of forcing `markdown-mode`. `.md` files open in `markdown-mode`, `.altodo` files in `altodo-mode`, and other file types in their own major modes
+- Missing-link fontification: when `markdown-wiki-link-fontify-missing` is non-`nil`, existence checks also use the resolved path without `.altodo`, and `altodo-mode` refreshes wiki-link faces once on activation
+
+
 ## 6. Font-lock Design
 
 ### 6.1 Coexistence with markdown-mode

@@ -67,6 +67,7 @@
 (defvar altodo--count-cache)
 (defvar altodo--person-in-body-regex)
 (defvar read-eval)
+(declare-function markdown--project-root "markdown-mode" ())
 
 ;;; Constants and Variables
 
@@ -1611,6 +1612,89 @@ so a key keeps its Markdown meaning outside the tasks."
   "C-c C-v s r" #'altodo-sidebar-refresh
   "C-c C-j" (altodo--on-line #'altodo--task-or-comment-p #'altodo-goto-dependency))
 
+;;; Wiki Links
+
+(defun altodo--wiki-link-search-types ()
+  "Return active wiki-link search types from `markdown-mode' options."
+  (let ((ret (and (bound-and-true-p markdown-wiki-link-search-type)
+                  (cl-copy-list markdown-wiki-link-search-type))))
+    (when (and (bound-and-true-p markdown-wiki-link-search-subdirectories)
+               (not (memq 'sub-directories ret)))
+      (push 'sub-directories ret))
+    (when (and (bound-and-true-p markdown-wiki-link-search-parent-directories)
+               (not (memq 'parent-directories ret)))
+      (push 'parent-directories ret))
+    ret))
+
+(defun altodo--resolve-wiki-link-path (name directory search-types)
+  "Resolve wiki link NAME relative to DIRECTORY using SEARCH-TYPES.
+Unlike `markdown-convert-wiki-link-to-filename', this keeps NAME as written
+without appending `.altodo'.  When NAME is relative and does not exist under
+DIRECTORY, SEARCH-TYPES (`sub-directories', `parent-directories', `project')
+are searched in the same order as `markdown-mode'."
+  (save-match-data
+    (cond
+     ((or (null directory)
+          (string-empty-p name)
+          (file-name-absolute-p name)
+          (file-exists-p (expand-file-name name directory)))
+      name)
+     ((and (memq 'sub-directories search-types)
+           (file-directory-p directory)
+           (string= name (file-name-nondirectory name))
+           (car (directory-files-recursively
+                 directory (concat "\\`" (regexp-quote name) "\\'")))))
+     ((and (memq 'parent-directories search-types)
+           (let ((dir (locate-dominating-file directory name)))
+             (when dir
+               (expand-file-name name dir)))))
+     ((and (memq 'project search-types)
+           (string= name (file-name-nondirectory name))
+           (fboundp 'markdown--project-root)
+           (let ((root (markdown--project-root)))
+             (when (and root (file-directory-p root))
+               (car (directory-files-recursively
+                     root (concat "\\`" (regexp-quote name) "\\'")))))))
+     (t name))))
+
+(defun altodo--convert-wiki-link-to-filename (orig-fun name)
+  "Convert wiki link NAME to a filename without appending `.altodo'.
+Active only in `altodo-mode' buffers; otherwise delegate to ORIG-FUN."
+  (if (not (derived-mode-p 'altodo-mode))
+      (funcall orig-fun name)
+    (altodo--resolve-wiki-link-path
+     name
+     (when buffer-file-name
+       (file-name-directory buffer-file-name))
+     (altodo--wiki-link-search-types))))
+
+(defun altodo--follow-wiki-link (orig-fun name &optional other)
+  "Follow wiki link NAME in `altodo-mode' without forcing `markdown-mode'.
+When OTHER is non-nil, open the target file in another window.
+Outside `altodo-mode', delegate to ORIG-FUN."
+  (if (not (derived-mode-p 'altodo-mode))
+      (funcall orig-fun name other)
+    (let ((filename (markdown-convert-wiki-link-to-filename name))
+          (wp (when buffer-file-name
+                (file-name-directory buffer-file-name))))
+      (if (not wp)
+          (user-error "Must be visiting a file")
+        (let ((default-directory wp))
+          (if other
+              (find-file-other-window filename)
+            (find-file filename)))))))
+
+(defun altodo--setup-wiki-link-support ()
+  "Install buffer-scoped wiki-link advice for `altodo-mode'."
+  (unless (advice-member-p #'altodo--convert-wiki-link-to-filename
+                           'markdown-convert-wiki-link-to-filename)
+    (advice-add 'markdown-convert-wiki-link-to-filename :around
+                #'altodo--convert-wiki-link-to-filename))
+  (unless (advice-member-p #'altodo--follow-wiki-link
+                           'markdown-follow-wiki-link)
+    (advice-add 'markdown-follow-wiki-link :around
+                #'altodo--follow-wiki-link)))
+
 ;;; Mode Definition
 
 ;;;###autoload
@@ -1639,6 +1723,11 @@ tags, and dates.
 
   ;; === Other settings of markdown-mode ===
   (setq-local markdown-hide-markup nil)
+  (altodo--setup-wiki-link-support)
+  (when (and (bound-and-true-p markdown-enable-wiki-links)
+             (bound-and-true-p markdown-wiki-link-fontify-missing)
+             (fboundp 'markdown-fontify-buffer-wiki-links))
+    (markdown-fontify-buffer-wiki-links))
 
   ;; === Settings of altodo-mode ===
   ;; Add altodo font-lock keywords after markdown keywords

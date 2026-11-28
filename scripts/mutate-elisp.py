@@ -40,11 +40,14 @@ TARGET_FUNCTIONS = [
     "altodo--normalize-heading-path",
     "altodo--find-heading-prefix-match",
     "altodo--done-tag-time",
+    "altodo--wiki-link-search-types",
+    "altodo--resolve-wiki-link-path",
 ]
 
 TEST_FILES = [
     "test/spec-q1-q8-test.el",
     "test/sync-common-spec-test.el",
+    "test/wiki-link-test.el",
     "test/dsl-compiler-test.el",
     "test/dsl-review-test.el",
     "test/dsl-date-compile-test.el",

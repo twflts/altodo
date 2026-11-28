@@ -4,7 +4,7 @@
 
 ## 使い方
 
-- 全体: 118 ファイル、1194 テスト
+- 全体: 119 ファイル、1204 テスト
 - 実行: `scripts/run-tests.sh [test/NAME.el]`。ベースラインとの差分だけを報告する
 - 関数に対応するテストを探す: `grep -l 'altodo--関数名' test/*.el`
 - 共通の道具: `test/altodo-test-helper.el`（`altodo-test-with-buffer`、`-with-temp-dir`、`-with-locals`、`-with-today`、`altodo-test-file`）
@@ -179,6 +179,7 @@
 | `matcher-remaining-test` | 4 | Tests for remaining matcher functions | `altodo--dep-blocked-text-matcher`、`altodo--due-overdue-severe-text-matcher`、`altodo--start-not-yet-text-matcher` |  |
 | `task-operation-test` | 1 | Tests for task operation functions | `altodo-add-task` |  |
 | `user-command-remaining-test` | 4 | Tests for remaining user commands | `altodo-set-task-progress`、`altodo-set-task-waiting`、`altodo-set-task-cancelled` |  |
+| `wiki-link-test` | 10 | Tests for wiki-link resolution in altodo-mode | `altodo--resolve-wiki-link-path`、`altodo--wiki-link-search-types` |  |
 
 ## test/archive
 

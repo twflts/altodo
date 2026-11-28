@@ -560,6 +560,16 @@ alist 形式で複数の変数を指定可能：
 - 件数: `:title` の `%n` に、一致した件数を表示する。`:count-format` で、件数の計算の有無を指定する
 
 
+### 5.9 Wiki リンクの解決
+
+`altodo-mode` バッファ内の `markdown-mode` wiki リンク（`[[...]]`）では、現在ファイルの拡張子 `.altodo` を補完せず記載どおりのパスで対象を開く。`markdown-mode` 標準の `markdown-convert-wiki-link-to-filename` はバッファ拡張子を無条件に付加するため、`[[.claude/memo/.../memo.md]]` が `...memo.md.altodo` へ遷移する問題を防止する。
+
+- 対象スコープ: `altodo--setup-wiki-link-support` が `markdown-convert-wiki-link-to-filename` と `markdown-follow-wiki-link` にバッファ限定（`(derived-mode-p 'altodo-mode)`）の `:around` advice を設定する。通常の `markdown-mode` バッファの動作は変更しない
+- パス解決（`altodo--resolve-wiki-link-path`）: 拡張子の有無にかかわらず `.altodo` を付与せず、空白置換も行わず記載どおりのパスを保持する。相対パスが現在ディレクトリに存在しない場合は `markdown-mode` と同じ順序で `sub-directories`、`parent-directories`、`project` の探索設定を参照し、一致がなければ記載どおりのパスを返す。呼び出し元の `match-data` は破壊しない
+- 遷移後のメジャーモード（`altodo--follow-wiki-link`）: `find-file`（別ウィンドウ指定時は `find-file-other-window`）が自動判定したメジャーモードを維持し、`markdown-mode` を強制適用しない。`.md` は `markdown-mode`、`.altodo` は `altodo-mode`、その他の拡張子はそのファイルのメジャーモードで開く
+- 存在確認の色付け: `markdown-wiki-link-fontify-missing` が非 `nil` の場合も、`.altodo` を付加しない実パスで存在判定し、`altodo-mode` 起動直後に 1 回再色付けする
+
+
 ## 6. Font-lock 設計
 
 ### 6.1 markdown-mode との共存
