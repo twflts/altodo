@@ -443,6 +443,10 @@ class TestCliEndToEnd(unittest.TestCase):
                 "invalid-id-format",
             ):
                 self.assertIn(code, out_rules)
+            # M2: --require-id 不正値は日本語エラー（終了コード 2）で統一
+            r_bad_req = run_cli(["lint", str(f_rules), "--require-id", "bogus"])
+            self.assertEqual(r_bad_req.returncode, 2)
+            self.assertIn("roots または all", r_bad_req.stderr.decode("utf-8"))
 
             # 要望 8: filter --count-by
             f_cb = Path(td) / "cb.altodo"

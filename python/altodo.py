@@ -3874,7 +3874,8 @@ def _lint_local_checks(
                     )
                 )
             masked_raw = doc._masked_raw(info.line_idx)
-            if _EMPTY_ID_TAG_RE.search(masked_raw):
+            has_empty_id = bool(_EMPTY_ID_TAG_RE.search(masked_raw))
+            if has_empty_id:
                 issues.append(
                     LintIssue(
                         line_no=ln,
@@ -3954,7 +3955,11 @@ def _lint_local_checks(
                                     message=f"ネスト深さ {depth} が上限 {rules.max_depth} を超えています。",
                                 )
                             )
-                    if rules.require_id is not None and not has_valid_id:
+                    if (
+                        rules.require_id is not None
+                        and not has_valid_id
+                        and not has_empty_id
+                    ):
                         if rules.require_id == "all" or info.indent == 0:
                             issues.append(
                                 LintIssue(
@@ -4557,7 +4562,7 @@ def _build_parser() -> _StrictArgumentParser:
     p_lint.add_argument(
         "--require-id",
         dest="require_id",
-        choices=["roots", "all"],
+        metavar="{roots,all}",
         default=None,
         help="タスク行への #id 必須範囲（roots または all。欠如を missing-id で報告）",
     )

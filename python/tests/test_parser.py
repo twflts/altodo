@@ -759,6 +759,13 @@ class TestParseDocument(unittest.TestCase):
             {i.line_no for i in all_id_issues if i.code == "missing-id"},
             {5, 6, 7},
         )
+        # M1: 空の #id: 行では empty-id のみを報告し、missing-id を重複報告しない
+        empty_id_doc = parse_document(["[ ] blank id #id:"])
+        empty_id_codes = [
+            i.code
+            for i in lint_document(empty_id_doc, rules=LintRules(require_id="roots"))
+        ]
+        self.assertEqual(empty_id_codes, ["empty-id"])
 
 
 if __name__ == "__main__":
